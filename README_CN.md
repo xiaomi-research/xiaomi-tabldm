@@ -227,6 +227,48 @@ clf = TabLDMClassifier(
 | **Xiaomi-TabLDM** | [`XiaomiTabLDMClassifier`](https://huggingface.co/occams/Xiaomi-TabLDM/resolve/main/checkpoints/clf_default.ckpt) | [`XiaomiTabLDMRegressor`](https://huggingface.co/occams/Xiaomi-TabLDM/resolve/main/checkpoints/reg_default.ckpt) |
 
 
+## 模型版本
+
+| 版本 | 估计器 | 检查点 | 额外要求 |
+| --- | --- | --- | --- |
+| **v1**（默认） | `TabLDMClassifier`、`TabLDMRegressor` | Hugging Face，或本地 `model_path` | 无 |
+| **v1.5** | `TabLDMv15Classifier`、`TabLDMv15Regressor` | 仅本地 `model_path`（尚未上传 Hub） | NVIDIA [`sdm`](#v15-依赖)，Python >= 3.11 |
+
+v1 保持不变，仍是默认版本。可以按类选择版本，也可以按名称选择：
+
+```python
+from tabldm import get_estimator_class
+
+Regressor = get_estimator_class("regression", model_version="v1.5")   # 省略则为 "v1"
+reg = Regressor(model_path="/path/to/v1_5_reg.ckpt")
+
+# 或者由检查点决定（读取其中记录的 config）：
+Regressor = get_estimator_class("regression", model_path="/path/to/v1_5_reg.ckpt")
+reg.fit(X_train, y_train)
+pred = reg.predict(X_test)
+```
+
+v1.5 使用 Kumo-large 主干，并在最后若干个 ICL 块上把前馈网络替换为稀疏混合专家（MoE）。它与 v1
+是不同的架构，因此 v1 检查点不能加载到 v1.5 估计器，反之亦然。它的估计器与 v1 有以下不同：
+
+- `model_path` 必填；v1.5 权重不会自动下载。
+- `recipe_mode` 选择推理 recipe：`"official"`（默认；16 个集成成员、特征上限 500、完整上下文、类别列按类别类型处理）
+  或 `"matched"`（检查点训练时使用的 GraphSCM recipe：32 个成员、100 个特征、10,000 行上下文、所有列按数值处理）。
+  recipe 固定的参数（`n_estimators`、`feature_cap`、`max_context_rows`、`low_cardinality`、
+  `feat_shuffle_method`）都可以显式传入覆盖。`max_context_rows=0` 或 `None` 表示使用完整训练集；
+  默认值 `-1` 表示沿用 recipe 的取值。
+- 数值数组中的类别列用 `cat_indices=[...]` 标注（0 起始的整数编码）。
+- 推理使用 float32 且为单进程，这两个类没有 `use_amp`、`n_jobs`、`kv_cache`、`offload_mode`；KV 缓存在 `fit` 时总会记录。
+- 内存：记录的缓存占用最大，并随集成成员数、上下文行数和列数增长。大表请降低 `n_estimators` 或设置 `max_context_rows`。
+
+### v1.5 依赖
+
+v1.5 继承了 NVIDIA `sdm`（structured-data-models，Apache-2.0）中的 Kumo 模块。本包不内置 `sdm`，
+所以 `import tabldm` 不需要它，`fit` 时才需要。`sdm` 要求 Python 3.11 及以上。如果你持有的是源码目录而不是已安装的包，
+请把 `TABLDM_SDM_ROOT` 指向包含 `sdm` 文件夹的目录。缺少 `sdm` 时会抛出带说明的 `ImportError`。
+
+新增模型版本时，在 `tabldm/version.py` 中注册，并像 `tabldm/v1_5/` 一样放进各自的子包。旧的 `tabldm._model` / `tabldm._sklearn` 导入路径仍指向 `tabldm.v1`，因此用 `save()` 保存的估计器可以继续加载。
+
 ## 测试
 
 ```bash
@@ -235,6 +277,12 @@ pytest tests/test_infer_package.py -v
 ```
 
 默认情况下，测试会在 `../checkpoints` 中查找检查点。可以通过环境变量 `TABLDM_CKPT_DIR` 覆盖该位置。如果未找到检查点，测试会自动跳过。
+
+```bash
+pytest tests/test_model_versions.py -v   # 版本注册表与 v1.5 配置；无需 GPU
+```
+
+v1.5 的端到端测试只有在 `sdm` 可用（Python >= 3.11）且通过 `TABLDM_V15_REG_CKPT` 和/或 `TABLDM_V15_CLS_CKPT` 指定了检查点时才会运行，否则自动跳过。
 
 ## 许可证
 
@@ -270,20 +318,28 @@ Xiaomi-TabLDM 是一种类似于 TabPFN 和 TabICL 的表格基础模型。它�
 
 ```
 tabldm/
-├── __init__.py          # 公共 API：估计器与 InferenceConfig
-├── __about__.py         # 版本号
-├── _model/              # PyTorch 模型与推理引擎
-│   ├── tabldm.py                 # TabLDM 基础模块
-│   ├── attnres_light_rmsnorm.py # AttnRes/RMSNorm 架构
-│   ├── attnres_light_rmsnorm_moe.py # MoE 架构
-│   ├── embedding*.py, interaction.py, learning.py, encoders.py, layers.py
-│   ├── attention.py, rope.py, ssmax.py, moe.py, quantile_dist.py
-│   ├── kv_cache.py, kv_cache_attnres.py
-│   ├── inference.py, inference_config.py
-└── _sklearn/            # scikit-learn 接口
-    ├── base.py, classifier.py, regressor.py
-    ├── preprocessing.py, sklearn_utils.py
-    └── *_dualstream_moe.py   # MoE 估计器
+├── __init__.py          # 公共 API：估计器、InferenceConfig、版本辅助函数
+├── __about__.py         # 包版本号
+├── version.py           # 模型版本注册表、按检查点识别版本、get_estimator_class
+├── v1/                  # 模型 v1（默认）
+│   ├── _model/                   # PyTorch 模型与推理引擎
+│   │   ├── tabldm.py                 # TabLDM 基础模块
+│   │   ├── attnres_light_rmsnorm.py  # AttnRes/RMSNorm 架构
+│   │   ├── attnres_light_rmsnorm_moe.py  # MoE 架构
+│   │   ├── embedding*.py, interaction.py, learning.py, encoders.py, layers.py
+│   │   ├── attention.py, rope.py, ssmax.py, moe.py, quantile_dist.py
+│   │   ├── kv_cache.py, kv_cache_attnres.py
+│   │   └── inference.py, inference_config.py
+│   └── _sklearn/                 # scikit-learn 接口
+│       ├── base.py, classifier.py, regressor.py
+│       └── preprocessing.py, sklearn_utils.py
+└── v1_5/                # 模型 v1.5（需要可选依赖 sdm）
+    ├── estimators.py             # TabLDMv15Classifier / TabLDMv15Regressor
+    ├── _compat.py                # sdm 查找与安装提示
+    └── model/
+        ├── wrapper.py, recipe.py     # 检查点加载与推理 recipe
+        ├── moe.py, encoder.py        # Kumo MoE 前馈与可选编码器扩展
+        └── config.py                 # 不依赖 sdm 的辅助代码与 RECIPES
 ```
 
 ## 引用

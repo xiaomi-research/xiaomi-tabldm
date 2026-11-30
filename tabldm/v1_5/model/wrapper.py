@@ -26,7 +26,7 @@ from sdm.models.kumo.tabular.model import (
 )
 from sdm.task import Task
 
-from tabldm.v1_5.model.config import checkpoint_is_moe
+from tabldm.v1_5.model.config import checkpoint_is_moe, evaluation_weights
 from tabldm.v1_5.model.moe import build_kumo_model
 
 
@@ -63,13 +63,9 @@ class KumoTabularLocal(KumoTabular):
         if not model_path:
             raise ValueError("model_path is required: v1.5 checkpoints are not downloaded.")
         checkpoint = torch.load(model_path, map_location="cpu", weights_only=True)
-        if not (isinstance(checkpoint, dict) and "state_dict" in checkpoint):
-            raise ValueError(
-                f"{model_path} is not a v1.5 trainer checkpoint "
-                "(a dict with 'config' and 'state_dict' keys)"
-            )
-        config = dict(checkpoint.get("config") or {})
-        state = checkpoint["state_dict"]
+        config, state = evaluation_weights(checkpoint)
+        config = dict(config or {})
+        del checkpoint  # optimizer / scheduler state is not needed for inference
         if not config:
             config = {
                 "num_classes": 10 if task_key == Task.classification else 0,

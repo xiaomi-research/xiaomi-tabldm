@@ -99,7 +99,13 @@ def test_imports():
     expected = {
         "TabLDMClassifier",
         "TabLDMRegressor",
+        "TabLDMv15Classifier",
+        "TabLDMv15Regressor",
         "InferenceConfig",
+        "get_estimator_class",
+        "detect_version",
+        "VERSIONS",
+        "DEFAULT_VERSION",
     }
     assert set(tabldm.__all__) == expected
     from tabldm import (
@@ -114,7 +120,7 @@ def test_imports():
 
 def test_transform_to_numerical_preserves_numeric_first_order():
     """Mixed DataFrames keep TALENT's numeric-before-categorical order."""
-    from tabldm._sklearn.preprocessing import TransformToNumerical
+    from tabldm.v1._sklearn.preprocessing import TransformToNumerical
 
     X = pd.DataFrame(
         {
@@ -133,7 +139,7 @@ def test_transform_to_numerical_preserves_numeric_first_order():
 
 
 def test_ensemble_randomizes_categorical_codes_and_class_codes():
-    from tabldm._sklearn.preprocessing import EnsembleGenerator
+    from tabldm.v1._sklearn.preprocessing import EnsembleGenerator
 
     rows = np.arange(24, dtype=np.float64)
     X = np.column_stack((rows, rows % 3, rows % 2))
@@ -206,7 +212,7 @@ def test_ensemble_randomizes_categorical_codes_and_class_codes():
 
 
 def test_ensemble_random_class_code_is_used_for_one_member():
-    from tabldm._sklearn.preprocessing import EnsembleGenerator
+    from tabldm.v1._sklearn.preprocessing import EnsembleGenerator
 
     X = np.column_stack((np.arange(20, dtype=np.float64), np.arange(20) % 2))
     y = np.arange(20, dtype=np.int64) % 3

@@ -258,6 +258,56 @@ local filesystem path. The first lookup uses the local Hugging Face cache
 | **Xiaomi-TabLDM** | [`XiaomiTabLDMClassifier`](https://huggingface.co/occams/Xiaomi-TabLDM/resolve/main/checkpoints/clf_default.ckpt) | [`XiaomiTabLDMRegressor`](https://huggingface.co/occams/Xiaomi-TabLDM/resolve/main/checkpoints/reg_default.ckpt) |
 
 
+## Model Versions
+
+| Version | Estimators | Checkpoints | Extra requirement |
+| ------- | ---------- | ----------- | ----------------- |
+| **v1** (default) | `TabLDMClassifier`, `TabLDMRegressor` | Hugging Face, or local `model_path` | none |
+| **v1.5** | `TabLDMv15Classifier`, `TabLDMv15Regressor` | local `model_path` only (not yet on the Hub) | NVIDIA [`sdm`](#v15-requirements), Python >= 3.11 |
+
+v1 is unchanged and stays the default. Pick a version by class, or by name:
+
+```python
+from tabldm import get_estimator_class
+
+Regressor = get_estimator_class("regression", model_version="v1.5")   # "v1" if omitted
+reg = Regressor(model_path="/path/to/v1_5_reg.ckpt")
+
+# or let the checkpoint decide (reads its recorded config):
+Regressor = get_estimator_class("regression", model_path="/path/to/v1_5_reg.ckpt")
+reg.fit(X_train, y_train)
+pred = reg.predict(X_test)
+```
+
+v1.5 uses a Kumo-large backbone whose feed-forward is a sparse Mixture-of-Experts on the last ICL
+blocks. It is a different architecture from v1, so a v1 checkpoint does not load into a v1.5
+estimator or the other way round. Its estimators differ from v1 in these ways:
+
+- `model_path` is required; v1.5 weights are not downloaded.
+- `recipe_mode` selects the inference recipe: `"official"` (default; 16 ensemble members, 500
+  feature cap, full context, categorical columns typed categorical) or `"matched"` (the GraphSCM
+  recipe the checkpoints were trained under: 32 members, 100 features, 10,000 context rows, every
+  column numerical). Any knob the recipe fixes (`n_estimators`, `feature_cap`, `max_context_rows`,
+  `low_cardinality`, `feat_shuffle_method`) can be overridden by passing it. `max_context_rows=0`
+  or `None` means the full training split; the default `-1` means "use the recipe's value".
+- Mark categorical columns of a numeric array with `cat_indices=[...]` (0-based integer codes).
+- Inference is float32 and single-process. `use_amp`, `n_jobs`, `kv_cache` and `offload_mode`
+  do not exist on these classes. The key/value cache is always recorded at `fit`.
+- Memory: the recorded cache dominates and grows with ensemble members, context rows and columns.
+  Lower `n_estimators` or set `max_context_rows` on large tables.
+
+### <a id="v15-requirements"></a>v1.5 requirements
+
+v1.5 subclasses the Kumo modules of NVIDIA's `sdm` (structured-data-models, Apache-2.0), which is
+not bundled with this package, so `import tabldm` never needs it; `fit` does. `sdm` needs Python
+3.11 or newer. If you have a source checkout rather than an installed package, point
+`TABLDM_SDM_ROOT` at the directory that contains the `sdm` folder. A missing `sdm` raises an
+`ImportError` that says so.
+
+To add a model version, register it in `tabldm/version.py` and implement it in its own subpackage
+like `tabldm/v1_5/`. Old `tabldm._model` / `tabldm._sklearn` import paths still resolve to `tabldm.v1`, so
+estimators saved with `save()` keep loading.
+
 ## Testing
 
 ```bash
@@ -268,6 +318,13 @@ pytest tests/test_infer_package.py -v
 By default, the tests look for checkpoints in `../checkpoints`. Override
 this location with the `TABLDM_CKPT_DIR` environment variable. If no checkpoint is
 found, the tests are skipped automatically.
+
+```bash
+pytest tests/test_model_versions.py -v   # version registry and v1.5 configuration; no GPU needed
+```
+
+The v1.5 end-to-end tests run only with `sdm` available (Python >= 3.11) and a checkpoint named
+by `TABLDM_V15_REG_CKPT` and/or `TABLDM_V15_CLS_CKPT`; otherwise they are skipped.
 
 ## License
 
@@ -316,20 +373,28 @@ following operations:
 
 ```
 tabldm/
-├── __init__.py          # Public API: estimators + InferenceConfig
-├── __about__.py         # Version number
-├── _model/              # PyTorch model + inference engine
-│   ├── tabldm.py                 # Base TabLDM module
-│   ├── attnres_light_rmsnorm.py # AttnRes/RMSNorm architecture
-│   ├── attnres_light_rmsnorm_moe.py # MoE architecture
-│   ├── embedding*.py, interaction.py, learning.py, encoders.py, layers.py
-│   ├── attention.py, rope.py, ssmax.py, moe.py, quantile_dist.py
-│   ├── kv_cache.py, kv_cache_attnres.py
-│   ├── inference.py, inference_config.py
-└── _sklearn/            # scikit-learn interface
-    ├── base.py, classifier.py, regressor.py
-    ├── preprocessing.py, sklearn_utils.py
-    └── *_dualstream_moe.py   # MoE estimators
+├── __init__.py          # Public API: estimators, InferenceConfig, version helpers
+├── __about__.py         # Package version number
+├── version.py           # Model version registry, checkpoint-based detection, get_estimator_class
+├── v1/                  # Model line v1 (default)
+│   ├── _model/                   # PyTorch model + inference engine
+│   │   ├── tabldm.py                 # Base TabLDM module
+│   │   ├── attnres_light_rmsnorm.py  # AttnRes/RMSNorm architecture
+│   │   ├── attnres_light_rmsnorm_moe.py  # MoE architecture
+│   │   ├── embedding*.py, interaction.py, learning.py, encoders.py, layers.py
+│   │   ├── attention.py, rope.py, ssmax.py, moe.py, quantile_dist.py
+│   │   ├── kv_cache.py, kv_cache_attnres.py
+│   │   └── inference.py, inference_config.py
+│   └── _sklearn/                 # scikit-learn interface
+│       ├── base.py, classifier.py, regressor.py
+│       └── preprocessing.py, sklearn_utils.py
+└── v1_5/                # Model line v1.5 (needs the optional sdm package)
+    ├── estimators.py             # TabLDMv15Classifier / TabLDMv15Regressor
+    ├── _compat.py                # sdm lookup and install hint
+    └── model/
+        ├── wrapper.py, recipe.py     # checkpoint loading and inference recipes
+        ├── moe.py, encoder.py        # Kumo MoE feed-forward and optional encoder extensions
+        └── config.py                 # sdm-free helpers and RECIPES
 ```
 
 ## Citation

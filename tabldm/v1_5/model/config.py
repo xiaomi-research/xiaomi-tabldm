@@ -198,3 +198,42 @@ RECIPES: dict[str, dict] = {
         "feat_shuffle_method": "random",
     },
 }
+
+
+def inference_state(state: dict, *, classification: bool) -> dict:
+    """Fold the native one-hot label projections into embeddings, without mutating ``state``.
+
+    Training stores ``y_emb`` as ``Linear(K, D)`` (``weight`` ``[D, K]`` plus ``bias``); inference
+    uses ``Embedding(K, D)`` (``weight`` ``[K, D]``), so ``weight.T + bias``.
+    """
+    state = dict(state)
+    if classification:
+        for prefix in ("row_embedding.y_emb", "icl_block.y_emb"):
+            bias = state.pop(f"{prefix}.bias")
+            state[f"{prefix}.weight"] = state[f"{prefix}.weight"].T.contiguous() + bias
+    return state
+
+
+def evaluation_weights(checkpoint: dict) -> tuple[dict | None, dict]:
+    """``(config, state_dict)`` for the inference model from any supported checkpoint layout.
+
+    * legacy trainer: ``{"config", "state_dict"}``, already in inference form;
+    * native training: ``{"model", "official_training", "config", ...}``, with the one-hot label
+      projections folded by :func:`inference_state`;
+    * bare state dict with ``row_embedding.*`` keys (``config`` is ``None``).
+    """
+    if not isinstance(checkpoint, dict):
+        raise ValueError("Expected a v1.5 checkpoint dictionary")
+    if "state_dict" in checkpoint:
+        return dict(checkpoint.get("config") or {}), checkpoint["state_dict"]
+    if "model" in checkpoint and "official_training" in checkpoint:
+        config = dict(checkpoint.get("config") or {})
+        if "num_classes" not in config:
+            raise ValueError("Native v1.5 checkpoint is missing its model config")
+        return config, inference_state(checkpoint["model"], classification=config["num_classes"] > 0)
+    if any(key.startswith("row_embedding.") for key in checkpoint):
+        return None, checkpoint
+    raise ValueError(
+        "Expected a v1.5 checkpoint: {'config', 'state_dict'}, a native training checkpoint "
+        "{'model', 'official_training', 'config'}, or a bare state_dict"
+    )
