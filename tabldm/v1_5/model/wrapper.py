@@ -1,0 +1,114 @@
+# Copyright (C) 2026 Xiaomi Corporation
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""KumoTabularLocal: load a v1.5 checkpoint into the sdm KumoTabular inference harness,
+with a selectable recipe."""
+
+from __future__ import annotations
+
+import torch
+
+from sdm.models.kumo.tabular.model import (
+    MODEL_KWARGS,
+    KumoTabular,
+    default_recipe,
+)
+from sdm.task import Task
+
+from tabldm.v1_5.model.config import checkpoint_is_moe
+from tabldm.v1_5.model.moe import build_kumo_model
+
+
+class KumoTabularLocal(KumoTabular):
+    """KumoTabular that loads a tabldm-kumo training checkpoint.
+
+    Args:
+        task: "classification" | "regression".
+        size: "small" | "medium" | "large" (only used to fill a missing config).
+        device: torch device or None (PyTorch default).
+        model_path: path to a v1.5 trainer checkpoint ({"config", "state_dict"}).
+            Required: v1.5 weights are not downloaded.
+        recipe_mode: "official" (sdm default_recipe) or "matched"
+            (GraphSCM-matched, see tabldm.v1_5.model.recipe).
+        recipe_params: kwargs for training_matched_recipe (matched mode only).
+    """
+
+    def __init__(
+        self,
+        task,
+        size: str = "large",
+        device=None,
+        model_path: str | None = None,
+        recipe_mode: str = "matched",
+        recipe_params: dict | None = None,
+    ) -> None:
+        super().__init__(task=task, size=size, pretrained=False, device=device)
+        if recipe_mode not in ("official", "matched"):
+            raise ValueError(f"Unknown recipe_mode: {recipe_mode!r}")
+        self.recipe_mode = recipe_mode
+        self.recipe_params = dict(recipe_params or {})
+
+        task_key = Task(task)
+        if not model_path:
+            raise ValueError("model_path is required: v1.5 checkpoints are not downloaded.")
+        checkpoint = torch.load(model_path, map_location="cpu", weights_only=True)
+        if not (isinstance(checkpoint, dict) and "state_dict" in checkpoint):
+            raise ValueError(
+                f"{model_path} is not a v1.5 trainer checkpoint "
+                "(a dict with 'config' and 'state_dict' keys)"
+            )
+        config = dict(checkpoint.get("config") or {})
+        state = checkpoint["state_dict"]
+        if not config:
+            config = {
+                "num_classes": 10 if task_key == Task.classification else 0,
+                "num_quantiles": 0 if task_key == Task.classification else 999,
+                **MODEL_KWARGS[size],
+            }
+        if checkpoint_is_moe(state) != bool(config.get("moe_num_experts", 0)):
+            raise ValueError(
+                f"Checkpoint at {model_path} does not match its recorded "
+                "config (MoE vs dense). Corrupted or mislabeled checkpoint."
+            )
+        model = build_kumo_model(config, device=device)
+        # build_kumo_model already dropped the MoE staging linears, and the
+        # trainer saves after dropping, so a strict load must succeed.
+        model.load_state_dict(state, strict=True)
+        self.models[task_key] = model
+        if device is not None:
+            # load_state_dict copies values without moving modules, so a
+            # submodule built on another device stays there and the first
+            # CUDA forward fails deep inside the model (e.g. in a router
+            # matmul). Fail here, with the offending parameter names.
+            target = device if isinstance(device, torch.device) else torch.device(device)
+            stray = [
+                name
+                for name, param in self.named_parameters()
+                if param.device.type != target.type
+            ]
+            if stray:
+                raise RuntimeError(
+                    f"Model parameters not on {target}: {stray[:5]} "
+                    f"({len(stray)} total)"
+                )
+        self.eval()
+
+    def default_recipe(self):
+        # Overrides the classmethod on KumoTabular; ICLModel.fit/predict call
+        # self.default_recipe() on the instance when recipe=None.
+        if self.recipe_mode == "matched":
+            from tabldm.v1_5.model.recipe import training_matched_recipe
+
+            return training_matched_recipe(**self.recipe_params)
+        return default_recipe()

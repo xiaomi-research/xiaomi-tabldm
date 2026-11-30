@@ -64,10 +64,10 @@ from .preprocessing import (
 )
 from .sklearn_utils import _moe_load_mismatch, validate_data, _num_samples
 
-from tabldm import InferenceConfig
-from tabldm._model.attnres_light_rmsnorm_moe import TabLDMSparseMoE
-from tabldm._model.embedding_dual_stream import ColEmbeddingDualStream
-from tabldm._model.kv_cache import TabLDMCache
+from tabldm.v1._model import InferenceConfig
+from tabldm.v1._model.attnres_light_rmsnorm_moe import TabLDMSparseMoE
+from tabldm.v1._model.embedding_dual_stream import ColEmbeddingDualStream
+from tabldm.v1._model.kv_cache import TabLDMCache
 
 
 # ---------------------------------------------------------------------------
