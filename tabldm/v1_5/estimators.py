@@ -39,6 +39,13 @@ Differences from the v1 estimators, all forced by the model line:
   in ``memory_report_`` and raised as a warning. The default only acts on inputs that would
   otherwise run out of memory.
 
+* ``enhance`` (classifier only, default off) switches on inference-time enhancement, with a
+  different method for two classes (``enhance_binary``) and for more (``enhance_multiclass``);
+  see :mod:`tabldm.v1_5.enhance`. The default multiclass method runs the model on three input
+  views (original, quantile-normalised, one-hot) and merges them by a geometric mean, then
+  applies dead-zone prior matching. It costs one ``fit`` + ``predict`` per view, and ``fit``
+  only stores the context (the views are fitted in ``predict_proba``).
+
 Regression: the recipe's target ``Standardize`` is fitted and inverted inside the model, so
 ``y`` can be passed raw, and normalising it first does not conflict with it.
 """
@@ -53,6 +60,14 @@ import numpy as np
 from sklearn.base import BaseEstimator, ClassifierMixin, RegressorMixin
 
 from tabldm.v1_5 import memory as mem
+from tabldm.v1_5.enhance import (
+    DEFAULT_VIEWS,
+    ViewBuilder,
+    geometric_mean,
+    match_deadzone_inv_n,
+    match_to_prior,
+    validate_enhance_options,
+)
 from tabldm.v1_5.model.config import RECIPES
 
 _MEMORY_MODES = ("off", "retry", "auto")
@@ -87,6 +102,10 @@ class _TabLDMv15Base(BaseEstimator):
         min_context_rows: int = 4096,
         chunk_memory_fraction: Optional[float] = None,
         kv_cache_dtype: Optional[str] = None,
+        enhance: bool = True,
+        enhance_binary: str = "none",
+        enhance_multiclass: str = "multiview_deadzone",
+        enhance_views: Sequence[str] = DEFAULT_VIEWS,
         random_state: int = 42,
         verbose: bool = False,
     ):
@@ -110,6 +129,10 @@ class _TabLDMv15Base(BaseEstimator):
         self.min_context_rows = min_context_rows
         self.chunk_memory_fraction = chunk_memory_fraction
         self.kv_cache_dtype = kv_cache_dtype
+        self.enhance = enhance
+        self.enhance_binary = enhance_binary
+        self.enhance_multiclass = enhance_multiclass
+        self.enhance_views = enhance_views
         self.random_state = random_state
         self.verbose = verbose
 
@@ -497,22 +520,131 @@ class _TabLDMv15Base(BaseEstimator):
 
 
 class TabLDMv15Classifier(ClassifierMixin, _TabLDMv15Base):
-    """v1.5 classifier. See the module docstring and :class:`_TabLDMv15Base` parameters."""
+    """v1.5 classifier. See the module docstring and :class:`_TabLDMv15Base` parameters.
+
+    Enhancement parameters (all inactive unless ``enhance=True``):
+
+    ``enhance_binary``
+        Method for two classes: ``"none"`` (plain model; the only one so far).
+    ``enhance_multiclass``
+        Method for three or more classes: ``"multiview"`` (geometric mean over the views),
+        ``"multiview_prior"`` (plus matching the mean prediction to the train class frequencies)
+        or ``"multiview_deadzone"`` (default; the matching is capped at ``1 / n_test``).
+    ``enhance_views``
+        Views for the multiclass methods, a subset of ``("v0", "v2", "v9")``.
+
+    With the matching methods ``predict_proba`` is transductive, see :mod:`tabldm.v1_5.enhance`.
+    """
 
     _task = "classification"
 
+    def _enhance_method(self, y) -> Optional[str]:
+        """The enhancement method for the number of classes in ``y``; ``None`` for the plain model."""
+        self._enhance_views_ = validate_enhance_options(self.enhance_binary, self.enhance_multiclass, self.enhance_views)
+        if not self.enhance:
+            return None
+        if len(np.unique(y)) <= 2:
+            return None if self.enhance_binary == "none" else self.enhance_binary
+        return self.enhance_multiclass
+
+    def fit(self, X, y):
+        self._views_ = None
+        self._enhance_method_ = method = self._enhance_method(y)
+        if method is None:
+            return super().fit(X, y)
+        if not self.model_path:
+            raise ValueError("model_path is required: v1.5 checkpoints are local files and are not downloaded.")
+        X = np.asarray(X, dtype=np.float64)
+        y = np.asarray(y)
+        if X.ndim != 2:
+            raise ValueError(f"X must be 2-dimensional, got shape {X.shape}.")
+        if len(X) != len(y):
+            raise ValueError(f"X and y have different lengths: {len(X)} != {len(y)}.")
+        resolved = self._resolved()
+        self.n_features_in_ = X.shape[1]
+        self.classes_, counts = np.unique(y, return_counts=True)
+        self.prior_ = counts / counts.sum()  # train class frequencies, classes_ order
+        # Columns typed categorical by the model are resolved once on the original table and kept
+        # fixed, so a view changes the values of the other columns only, never the typing.
+        merged_cat = self._resolve_cat_columns(X, resolved["low_cardinality"])
+        self._views_ = ViewBuilder(self._enhance_views_, self.cat_indices or [], merged_cat, self.random_state).fit(X)
+        self._X_context_, self._y_context_ = X, y
+        self.view_memory_reports_ = {}
+        return self
+
+    def _view_estimator(self, view: str, cat_columns) -> "TabLDMv15Classifier":
+        params = self.get_params()
+        params.update(enhance=False, cat_indices=list(cat_columns))
+        if view != "v0":  # the typing was resolved on the original table; do not infer it again
+            params["low_cardinality"] = "off"
+        return TabLDMv15Classifier(**params)
+
+    def _predict_proba_enhanced(self, X) -> np.ndarray:
+        X = np.asarray(X, dtype=np.float64)
+        probas = []
+        for view in self._views_.views:
+            x_train, cat = self._views_.transform(view, self._X_context_)
+            x_test, _ = self._views_.transform(view, X)
+            estimator = self._view_estimator(view, cat)
+            try:
+                estimator.fit(x_train, self._y_context_)
+                p = estimator.predict_proba(x_test)
+                if p.shape[1] != len(self.classes_) or not np.array_equal(estimator.classes_, self.classes_):
+                    raise RuntimeError(
+                        f"View {view!r} saw classes {estimator.classes_.tolist()}, expected {self.classes_.tolist()}; "
+                        "a memory-mode context reduction dropped a class."
+                    )
+                self.view_memory_reports_[view] = estimator.memory_report_
+            finally:
+                estimator.clear()
+                mem.release_memory()
+            probas.append(np.asarray(p, dtype=np.float64))
+            del x_train, x_test
+        merged = probas[0] if len(probas) == 1 else geometric_mean(probas)
+        self.deploy_agg_ = merged  # the merged probabilities before prior matching
+        method = self._enhance_method_
+        if method == "multiview":
+            result = merged
+        else:
+            if method == "multiview_prior":
+                result, info = match_to_prior(merged, self.prior_)
+            else:
+                result, info = match_deadzone_inv_n(merged, self.prior_)
+            info["n_test"] = len(merged)
+            self.prior_match_info_ = info
+            if not info["converged"]:
+                warnings.warn("Prior matching did not converge; see prior_match_info_.", RuntimeWarning, stacklevel=3)
+            if self.verbose:
+                print(f"[tabldm v1.5] prior match: iters={info['n_iter']} weights={np.round(info['weights'], 4).tolist()}", flush=True)
+        return result.astype(np.float32)
+
     def predict_proba(self, X):
         """Class probabilities, ``(n_samples, n_classes)``, column ``j`` is ``classes_[j]``."""
+        if getattr(self, "_views_", None) is not None:
+            return self._predict_proba_enhanced(X)
         return self._predict_table(X).astype(np.float32)
 
     def predict(self, X):
         return self.classes_[self.predict_proba(X).argmax(axis=1)]
+
+    def clear(self) -> None:
+        """Drop the model and, with enhancement, the stored context."""
+        super().clear()
+        for name in ("_X_context_", "_y_context_"):
+            if hasattr(self, name):
+                delattr(self, name)
+        self._views_ = None
 
 
 class TabLDMv15Regressor(RegressorMixin, _TabLDMv15Base):
     """v1.5 regressor. Predicts from the 999 output quantiles."""
 
     _task = "regression"
+
+    def fit(self, X, y):
+        if self.enhance:
+            raise ValueError("enhance is only available for the classifier.")
+        return super().fit(X, y)
 
     def predict(self, X, output_type: str = "mean"):
         """``"mean"`` or ``"median"`` over the predicted quantiles, in the target's own scale."""

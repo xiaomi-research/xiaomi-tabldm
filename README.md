@@ -304,6 +304,16 @@ estimator or the other way round. Its estimators differ from v1 in these ways:
   recorded in `memory_report_`. `kv_cache_dtype="fp8_per_head"` halves the cache. A run that
   still does not fit raises `tabldm.v1_5.memory.TabLDMOutOfMemoryError` with the knobs to turn.
   The estimates come from tensor shapes and have not been checked on a GPU.
+- Optional classifier enhancement, off by default: `TabLDMv15Classifier(model_path=..., enhance=True)`.
+  The method depends on the number of classes. Multiclass (`enhance_multiclass`, default
+  `"multiview_deadzone"`) runs the model on three views (original, quantile-normalised numerical
+  columns, one-hot of 3-10-level categoricals; `enhance_views`), merges them by a geometric mean,
+  and pulls the mean test prediction towards the train class frequencies, capped at `1 / n_test`.
+  `"multiview"` keeps only the merge, `"multiview_prior"` matches without the cap. Binary
+  (`enhance_binary`) is `"none"` for now. It costs one fit + predict per view; `fit` only stores
+  the context. The prior matching is transductive: pass the whole test table to one
+  `predict_proba` call. See `tabldm/v1_5/enhance.py`. It has been run on stubs only, not against
+  a checkpoint.
 
 ### <a id="v15-requirements"></a>v1.5 requirements
 
