@@ -34,10 +34,10 @@ from __future__ import annotations
 import torch
 from torch import Tensor, nn
 
-from sdm.models.kumo.tabular.block import KumoTabularTransformerBlock
-from sdm.models.kumo.tabular.icl import ICLBlock
-from sdm.models.kumo.tabular.model import _KumoTabular
-from sdm.nn import LogScale
+from tabldm.v1_5._vendor.sdm.models.kumo.tabular.block import KumoTabularTransformerBlock
+from tabldm.v1_5._vendor.sdm.models.kumo.tabular.icl import ICLBlock
+from tabldm.v1_5._vendor.sdm.models.kumo.tabular.model import _KumoTabular
+from tabldm.v1_5._vendor.sdm.nn import LogScale
 
 from tabldm.v1._model import moe as _sparse_moe
 from tabldm.v1_5.model.config import MOE_KEYS, _DENSE_CTOR_KEYS, resolve_moe_layers

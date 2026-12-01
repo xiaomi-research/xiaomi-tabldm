@@ -263,9 +263,9 @@ v1.5 使用 Kumo-large 主干，并在最后若干个 ICL 块上把前馈网络�
 
 ### v1.5 依赖
 
-v1.5 继承了 NVIDIA `sdm`（structured-data-models，Apache-2.0）中的 Kumo 模块。本包不内置 `sdm`，
-所以 `import tabldm` 不需要它，`fit` 时才需要。`sdm` 要求 Python 3.11 及以上。如果你持有的是源码目录而不是已安装的包，
-请把 `TABLDM_SDM_ROOT` 指向包含 `sdm` 文件夹的目录。缺少 `sdm` 时会抛出带说明的 `ImportError`。
+v1.5 基于 NVIDIA `sdm`（structured-data-models，Apache-2.0）中的 Kumo 模块。裁剪后的副本已内置在
+`tabldm/v1_5/_vendor/sdm/`（上游提交 `924e99273`，见其中的 `NOTICE`），无需另外安装 `sdm`，Python 3.10 即可。
+`torch`、`pyarrow`、`pandas`、`typing_extensions` 是常规依赖；`triton`、`flash-attn`、`cudf` 仍为可选。
 
 新增模型版本时，在 `tabldm/version.py` 中注册，并像 `tabldm/v1_5/` 一样放进各自的子包。旧的 `tabldm._model` / `tabldm._sklearn` 导入路径仍指向 `tabldm.v1`，因此用 `save()` 保存的估计器可以继续加载。
 
@@ -335,7 +335,7 @@ tabldm/
 │       └── preprocessing.py, sklearn_utils.py
 └── v1_5/                # 模型 v1.5（需要可选依赖 sdm）
     ├── estimators.py             # TabLDMv15Classifier / TabLDMv15Regressor
-    ├── _compat.py                # sdm 查找与安装提示
+    ├── _vendor/sdm/              # 内置的 NVIDIA sdm 子集（含 NOTICE、licenses/）
     └── model/
         ├── wrapper.py, recipe.py     # 检查点加载与推理 recipe
         ├── moe.py, encoder.py        # Kumo MoE 前馈与可选编码器扩展

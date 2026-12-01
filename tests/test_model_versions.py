@@ -163,18 +163,6 @@ def test_fit_requires_model_path():
         tabldm.TabLDMv15Regressor().fit(np.zeros((4, 2)), np.zeros(4))
 
 
-@pytest.mark.skipif(sys.version_info >= (3, 11), reason="sdm is importable on this Python")
-def test_missing_sdm_is_explained():
-    try:
-        import sdm  # noqa: F401
-    except ImportError:
-        pass
-    else:
-        pytest.skip("sdm is installed")
-    with pytest.raises(ImportError, match="sdm"):
-        tabldm.TabLDMv15Regressor(model_path="x.ckpt").fit(np.zeros((4, 2)), np.zeros(4))
-
-
 # --- v1.5 checkpoint helpers ---------------------------------------------
 
 @pytest.mark.parametrize(
@@ -243,19 +231,15 @@ def test_encoder_config_active_and_validated():
         config.encoder_config({"rowcol_attnres": True, "rowcol_attnres_scope": "x"})
 
 
-# --- needs sdm: end to end ------------------------------------------------
+# --- end to end (needs checkpoints) ------------------------------------------------
 
 _REG = os.environ.get("TABLDM_V15_REG_CKPT")
 _CLS = os.environ.get("TABLDM_V15_CLS_CKPT")
 
 
 def _need_sdm():
-    from tabldm.v1_5._compat import ensure_sdm
-
-    try:
-        ensure_sdm()
-    except ImportError as error:
-        pytest.skip(str(error))
+    """The sdm modules are vendored, so nothing to check beyond the import itself."""
+    import tabldm.v1_5._vendor.sdm  # noqa: F401
 
 
 @pytest.mark.skipif(not _REG or not os.path.isfile(_REG or ""), reason="TABLDM_V15_REG_CKPT not set")

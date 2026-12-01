@@ -28,10 +28,10 @@ from typing import Literal
 import torch
 from torch import Tensor, nn
 
-from sdm._memory import split_size
-from sdm.cache import Cache
-from sdm.models.kumo.tabular.cell_embedding import CellEmbedding
-from sdm.models.kumo.tabular.row_embedding import RowEmbedding
+from tabldm.v1_5._vendor.sdm._memory import split_size
+from tabldm.v1_5._vendor.sdm.cache import Cache
+from tabldm.v1_5._vendor.sdm.models.kumo.tabular.cell_embedding import CellEmbedding
+from tabldm.v1_5._vendor.sdm.models.kumo.tabular.row_embedding import RowEmbedding
 
 from tabldm.v1_5.model.config import encoder_config
 
@@ -64,8 +64,8 @@ class DualStreamCellEmbedding(CellEmbedding):
         return shifts
 
     def forward(self, x: Tensor, categorical_mask: Tensor, *,
-                train_size: int | None = None, cache: Cache | None = None,
-                batch_size_limit: int | Literal["auto"] | None = None,
+                train_size: int | None = None, num_columns: Tensor | None = None,
+                cache: Cache | None = None, batch_size_limit: int | Literal["auto"] | None = None,
                 out: Tensor | None = None) -> Tensor:
         # The original path owns context-only imputation and its cache entry.
         local = super().forward(x, categorical_mask, train_size=train_size,
@@ -165,7 +165,11 @@ class RowEmbeddingAttnRes(nn.Module):
         ])
 
     def forward(self, x: Tensor, y: Tensor, categorical_mask: Tensor, *,
-                cache: Cache | None = None) -> Tensor:
+                cache: Cache | None = None, num_columns: Tensor | None = None,
+                train_size: Tensor | None = None) -> Tensor:
+        # num_columns / train_size are the padded-batch arguments of newer sdm; v1.5 inference
+        # never pads, so they are always None here.
+        assert num_columns is None and train_size is None
         *batch, rows, columns = x.shape
         n_context = y.size(-1)
         k = self.readout_token.size(0)

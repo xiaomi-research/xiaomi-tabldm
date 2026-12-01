@@ -27,8 +27,10 @@ Differences from the v1 estimators, all forced by the model line:
 * ``fit(X, y)`` takes a numeric array. Columns listed in ``cat_indices`` hold 0-based integer
   codes and enter as the categorical stype; with ``low_cardinality="infer"`` numerical columns
   with 2 to 3 distinct train values are typed categorical too.
-* Inference is always float32 and single process, so ``use_amp``, ``n_jobs``,
-  ``kv_cache`` and ``offload_mode`` do not exist here.
+* Inference is single process, so ``n_jobs``, ``kv_cache`` and ``offload_mode`` do not exist
+  here. It runs in float32 unless ``amp_dtype="bfloat16"`` or ``"float16"`` is passed, which
+  wraps ``fit`` and ``predict`` in ``torch.autocast`` (bfloat16 is the safer choice; float16
+  can overflow in attention). Outputs are always returned as float32.
 
 Regression: the recipe's target ``Standardize`` is fitted and inverted inside the model, so
 ``y`` can be passed raw, and normalising it first does not conflict with it.
@@ -42,7 +44,6 @@ from typing import Optional
 import numpy as np
 from sklearn.base import BaseEstimator, ClassifierMixin, RegressorMixin
 
-from tabldm.v1_5._compat import ensure_sdm
 from tabldm.v1_5.model.config import RECIPES
 
 _RECIPE_KEYS = ("n_estimators", "feature_cap", "max_context_rows", "low_cardinality", "feat_shuffle_method")
@@ -68,6 +69,7 @@ class _TabLDMv15Base(BaseEstimator):
         batch_size: int = 4096,
         estimator_batch_size: int = 1,
         device=None,
+        amp_dtype: Optional[str] = None,
         random_state: int = 42,
         verbose: bool = False,
     ):
@@ -85,6 +87,7 @@ class _TabLDMv15Base(BaseEstimator):
         self.batch_size = batch_size
         self.estimator_batch_size = estimator_batch_size
         self.device = device
+        self.amp_dtype = amp_dtype
         self.random_state = random_state
         self.verbose = verbose
 
@@ -115,6 +118,22 @@ class _TabLDMv15Base(BaseEstimator):
         if self.device in (None, "auto"):
             return torch.device("cuda" if torch.cuda.is_available() else "cpu")
         return torch.device(self.device)
+
+    def _autocast(self, device):
+        """``torch.autocast`` context for ``amp_dtype``; a no-op for float32 (the default)."""
+        import contextlib
+
+        import torch
+
+        names = {None: None, "float32": None, "fp32": None,
+                 "bfloat16": torch.bfloat16, "bf16": torch.bfloat16,
+                 "float16": torch.float16, "fp16": torch.float16}
+        if self.amp_dtype not in names:
+            raise ValueError(f"Unknown amp_dtype {self.amp_dtype!r}. Use None, 'bfloat16' or 'float16'.")
+        dtype = names[self.amp_dtype]
+        if dtype is None:
+            return contextlib.nullcontext()
+        return torch.autocast(device_type=device.type, dtype=dtype)
 
     def _build_model(self, device, resolved: dict) -> None:
         from tabldm.v1_5.model.wrapper import KumoTabularLocal
@@ -147,12 +166,12 @@ class _TabLDMv15Base(BaseEstimator):
         if low_cardinality == "infer":
             import pandas as pd
 
-            from sdm import Stype, infer_stypes
+            from tabldm.v1_5._vendor.sdm import Stype, infer_stypes
 
             rest = [i for i in range(X.shape[1]) if i not in cat_columns]
             if rest:
                 frame = pd.DataFrame(X[:, rest]).rename(columns=str)
-                stypes = infer_stypes(frame, _low_cardinality="infer")
+                stypes = infer_stypes(frame)
                 cat_columns.update(c for c in rest if stypes.get(str(c)) == Stype.categorical)
         elif low_cardinality != "off":
             raise ValueError(f"Unknown low_cardinality: {low_cardinality!r}")
@@ -166,7 +185,7 @@ class _TabLDMv15Base(BaseEstimator):
         categorical cell path handles them; a code outside the fitted vocabulary becomes missing.
         """
         import torch
-        from sdm import CategoricalTensor, Stype, TableTensor
+        from tabldm.v1_5._vendor.sdm import CategoricalTensor, Stype, TableTensor
 
         cat_set = set(cat_columns)
         num_columns = [i for i in range(X.shape[1]) if i not in cat_set]
@@ -191,7 +210,6 @@ class _TabLDMv15Base(BaseEstimator):
 
         if not self.model_path:
             raise ValueError("model_path is required: v1.5 checkpoints are local files and are not downloaded.")
-        ensure_sdm()  # before any sdm use, so a missing sdm is reported with install instructions
         X = np.asarray(X)
         y = np.asarray(y)
         if X.ndim != 2:
@@ -230,17 +248,18 @@ class _TabLDMv15Base(BaseEstimator):
         # must live on the data device: sdm draws with device=<tensor device>, and torch rejects
         # a generator on another one.
         generator = torch.Generator(device=device).manual_seed(self.random_state)
-        self.model_.fit(
-            x=x_table,
-            y=y_tensor,
-            num_estimators=int(resolved["n_estimators"]),
-            estimator_batch_size=self.estimator_batch_size,
-            generator=generator,
-        )
+        with self._autocast(device):
+            self.model_.fit(
+                x=x_table,
+                y=y_tensor,
+                num_estimators=int(resolved["n_estimators"]),
+                estimator_batch_size=self.estimator_batch_size,
+                generator=generator,
+            )
         return self
 
     def _predict_table(self, X) -> np.ndarray:
-        from sdm import Stype, TableTensor
+        from tabldm.v1_5._vendor.sdm import Stype, TableTensor
 
         if not hasattr(self, "model_"):
             raise RuntimeError("This estimator is not fitted yet; call fit first.")
@@ -249,7 +268,8 @@ class _TabLDMv15Base(BaseEstimator):
         outputs = []
         for start in range(0, X.shape[0], self.batch_size):
             chunk = X[start : start + self.batch_size]
-            out = self.model_.predict(self._to_table(chunk, self.cat_columns_, device))
+            with self._autocast(device):
+                out = self.model_.predict(self._to_table(chunk, self.cat_columns_, device))
             tensor = out.numerical if hasattr(out, "numerical") else out
             if self._task == "classification" and isinstance(out, TableTensor):
                 # sdm aligns ensemble members by name and keeps the first member's shuffled class

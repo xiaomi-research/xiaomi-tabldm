@@ -14,7 +14,7 @@
 # limitations under the License.
 """Model line v1.5: Kumo backbone with a sparse-MoE feed-forward.
 
-Importing this package does not import ``sdm``; ``fit`` does (see :mod:`._compat`).
+The ``sdm`` modules it builds on are vendored in :mod:`tabldm.v1_5._vendor.sdm`.
 The model layer lives in :mod:`tabldm.v1_5.model`, the estimators in :mod:`.estimators`.
 """
 

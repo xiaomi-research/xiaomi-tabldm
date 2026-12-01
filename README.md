@@ -298,11 +298,10 @@ estimator or the other way round. Its estimators differ from v1 in these ways:
 
 ### <a id="v15-requirements"></a>v1.5 requirements
 
-v1.5 subclasses the Kumo modules of NVIDIA's `sdm` (structured-data-models, Apache-2.0), which is
-not bundled with this package, so `import tabldm` never needs it; `fit` does. `sdm` needs Python
-3.11 or newer. If you have a source checkout rather than an installed package, point
-`TABLDM_SDM_ROOT` at the directory that contains the `sdm` folder. A missing `sdm` raises an
-`ImportError` that says so.
+v1.5 builds on the Kumo modules of NVIDIA's `sdm` (structured-data-models, Apache-2.0). A trimmed
+copy is vendored in `tabldm/v1_5/_vendor/sdm/` (upstream commit `924e99273`, see its `NOTICE`), so
+no separate `sdm` install is needed and Python 3.10 is enough. `torch`, `pyarrow`, `pandas` and
+`typing_extensions` are regular dependencies; `triton`, `flash-attn` and `cudf` stay optional.
 
 To add a model version, register it in `tabldm/version.py` and implement it in its own subpackage
 like `tabldm/v1_5/`. Old `tabldm._model` / `tabldm._sklearn` import paths still resolve to `tabldm.v1`, so
@@ -388,9 +387,9 @@ tabldm/
 │   └── _sklearn/                 # scikit-learn interface
 │       ├── base.py, classifier.py, regressor.py
 │       └── preprocessing.py, sklearn_utils.py
-└── v1_5/                # Model line v1.5 (needs the optional sdm package)
+└── v1_5/                # Model line v1.5 (bundles a trimmed sdm in _vendor/)
     ├── estimators.py             # TabLDMv15Classifier / TabLDMv15Regressor
-    ├── _compat.py                # sdm lookup and install hint
+    ├── _vendor/sdm/              # vendored NVIDIA sdm subset (+ NOTICE, licenses/)
     └── model/
         ├── wrapper.py, recipe.py     # checkpoint loading and inference recipes
         ├── moe.py, encoder.py        # Kumo MoE feed-forward and optional encoder extensions

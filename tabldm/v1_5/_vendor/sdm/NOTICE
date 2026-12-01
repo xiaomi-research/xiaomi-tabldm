@@ -1,0 +1,30 @@
+Vendored copy of NVIDIA structured-data-models (``sdm``)
+=========================================================
+
+Source:   https://github.com/NVIDIA/structured-data-models
+Upstream commit: 924e99273 (2026-11-27, "Add `ShapleyExplainer` (#1431)")
+License:  Apache License 2.0 (licenses/LICENSE-sdm-Apache-2.0)
+Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+Modifications made by Xiaomi for Xiaomi-TabLDM (v1.5 model line):
+  * v1.5 code adapted to this version: ``ClipSigma(method="log")`` pinned in the matched recipe,
+    ``_low_cardinality`` replaced by the built-in low-cardinality rule of ``infer_stypes``,
+    encoder extensions accept the new ``num_columns`` / ``train_size`` arguments.
+  * Package renamed from ``sdm`` to ``tabldm.v1_5._vendor.sdm``; all imports rewritten.
+  * Trimmed to the modules needed by the Kumo tabular model: removed ``prior``, ``explain``,
+    ``evaluation``, ``testing``, the other model families (TabICLv2, TabFM, Chronos-2,
+    TimesFM-3, Timestral, Kumo relational/time series), ``processing.text``, ``nn.linear``
+    and the FP8 attention Triton kernel. ``sdm/models/tabfm/cell_embedding.py`` is kept
+    because the Kumo tabular cell embedding subclasses it.
+  * ``__init__.py`` of ``sdm``, ``sdm.models`` and ``sdm.models.kumo`` rewritten for the trimmed set.
+  * Added ``_compat.py`` (Python 3.10 fallbacks for ``StrEnum`` / ``Self``); generic
+    ``NamedTuple`` in ``relational/sampler.py`` now comes from ``typing_extensions``.
+  * ``torch.library`` custom-op namespace changed from ``sdm`` to ``tabldm_sdm`` so it cannot
+    clash with an installed ``sdm``. Removed the ``__main__`` benchmark block in
+    ``models/kumo/tabular/block.py``.
+
+Third-party code retained in this subset:
+  * TabICLv2 (BSD 3-Clause, Copyright (c) 2025 Soda team @ Inria): portions of
+    ``nn/scaling.py``. See licenses/LICENSE-TabICLv2-BSD-3-Clause.
+  * TabFM (Apache 2.0, Copyright 2026 Google LLC): ``models/tabfm/cell_embedding.py``.
+    See licenses/LICENSE-TabFM-Apache-2.0. (TabFM pretrained weights are not included.)

@@ -19,12 +19,12 @@ from __future__ import annotations
 
 import torch
 
-from sdm.models.kumo.tabular.model import (
+from tabldm.v1_5._vendor.sdm.models.kumo.tabular.model import (
     MODEL_KWARGS,
     KumoTabular,
     default_recipe,
 )
-from sdm.task import Task
+from tabldm.v1_5._vendor.sdm.task import Task
 
 from tabldm.v1_5.model.config import checkpoint_is_moe, evaluation_weights
 from tabldm.v1_5.model.moe import build_kumo_model

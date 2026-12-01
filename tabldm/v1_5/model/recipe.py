@@ -50,7 +50,7 @@ from __future__ import annotations
 
 import torch
 
-import sdm.processing as sp
+import tabldm.v1_5._vendor.sdm.processing as sp
 
 
 def training_matched_recipe(
@@ -79,7 +79,7 @@ def training_matched_recipe(
         sp.DropConstantColumns(),
         sp.Standardize(eps=1e-6),
         sp.Clip(-100.0, 100.0),
-        sp.ClipSigma(threshold=outlier_threshold),
+        sp.ClipSigma(threshold=outlier_threshold, method="log"),
     )
     if flip_sign:
         numerical = sp.Sequential(numerical, sp.FlipSign())
