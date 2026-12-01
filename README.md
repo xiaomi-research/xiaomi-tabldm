@@ -291,10 +291,19 @@ estimator or the other way round. Its estimators differ from v1 in these ways:
   `low_cardinality`, `feat_shuffle_method`) can be overridden by passing it. `max_context_rows=0`
   or `None` means the full training split; the default `-1` means "use the recipe's value".
 - Mark categorical columns of a numeric array with `cat_indices=[...]` (0-based integer codes).
-- Inference is float32 and single-process. `use_amp`, `n_jobs`, `kv_cache` and `offload_mode`
-  do not exist on these classes. The key/value cache is always recorded at `fit`.
-- Memory: the recorded cache dominates and grows with ensemble members, context rows and columns.
-  Lower `n_estimators` or set `max_context_rows` on large tables.
+- Inference is single-process. `use_amp`, `n_jobs`, `kv_cache` and `offload_mode` do not exist on
+  these classes. The key/value cache is always recorded at `fit`. Precision is `amp_dtype="auto"`:
+  bfloat16 on a CUDA device that supports it, float32 otherwise (`None` forces float32).
+- Memory: at `fit` the cell-embedding buffer `[rows, columns, 256]` is allocated whole per member
+  (about 52 GB in bf16 for 200k rows x 500 columns), and with several members the key/value cache
+  goes to pinned host memory. `memory_mode` guards this:
+  `"off"` changes nothing; `"retry"` halves the `predict` batch and retries `fit` with a smaller
+  `estimator_batch_size` and chunk size (`chunk_memory_fraction`), none of which changes results;
+  `"auto"` (default) also fits the context to the free memory, subsampling rows (stratified) and
+  then dropping columns, down to `min_context_rows`. Anything reduced raises a warning and is
+  recorded in `memory_report_`. `kv_cache_dtype="fp8_per_head"` halves the cache. A run that
+  still does not fit raises `tabldm.v1_5.memory.TabLDMOutOfMemoryError` with the knobs to turn.
+  The estimates come from tensor shapes and have not been checked on a GPU.
 
 ### <a id="v15-requirements"></a>v1.5 requirements
 

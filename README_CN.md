@@ -258,8 +258,11 @@ v1.5 使用 Kumo-large 主干，并在最后若干个 ICL 块上把前馈网络�
   `feat_shuffle_method`）都可以显式传入覆盖。`max_context_rows=0` 或 `None` 表示使用完整训练集；
   默认值 `-1` 表示沿用 recipe 的取值。
 - 数值数组中的类别列用 `cat_indices=[...]` 标注（0 起始的整数编码）。
-- 推理使用 float32 且为单进程，这两个类没有 `use_amp`、`n_jobs`、`kv_cache`、`offload_mode`；KV 缓存在 `fit` 时总会记录。
-- 内存：记录的缓存占用最大，并随集成成员数、上下文行数和列数增长。大表请降低 `n_estimators` 或设置 `max_context_rows`。
+- 推理为单进程，这两个类没有 `use_amp`、`n_jobs`、`kv_cache`、`offload_mode`；KV 缓存在 `fit` 时总会记录。精度由 `amp_dtype="auto"` 决定：支持 bf16 的 CUDA 设备用 bfloat16，否则 float32（传 `None` 强制 float32）。
+- 内存：`fit` 时每个成员要整块分配 cell 嵌入缓冲 `[行, 列, 256]`（20 万行×500 列在 bf16 下约 52 GB）；多成员时 KV 缓存放在 pinned 主机内存。`memory_mode` 负责防护：
+  `"off"` 不做任何处理；`"retry"` 在 `predict` 时对半缩小批大小，`fit` 时缩小 `estimator_batch_size` 和分块大小（`chunk_memory_fraction`）后重试，都不改变结果；
+  `"auto"`（默认）还会按空闲显存规划上下文：先分层采样降行，再降列，下限 `min_context_rows`。任何缩减都会发出 warning，并写入 `memory_report_`。
+  `kv_cache_dtype="fp8_per_head"` 可让缓存减半。仍放不下时抛出 `tabldm.v1_5.memory.TabLDMOutOfMemoryError`，并给出可调参数。估算只依据张量形状，尚未在 GPU 上核实。
 
 ### v1.5 依赖
 

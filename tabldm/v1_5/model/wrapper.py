@@ -77,6 +77,8 @@ class KumoTabularLocal(KumoTabular):
                 f"Checkpoint at {model_path} does not match its recorded "
                 "config (MoE vs dense). Corrupted or mislabeled checkpoint."
             )
+        #: The checkpoint's shape config, read by tabldm.v1_5.memory to estimate memory.
+        self.memory_config = dict(config)
         model = build_kumo_model(config, device=device)
         # build_kumo_model already dropped the MoE staging linears, and the
         # trainer saves after dropping, so a strict load must succeed.

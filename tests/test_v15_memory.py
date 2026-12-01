@@ -1,0 +1,282 @@
+# Copyright (C) 2026 Xiaomi Corporation
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Tests for the v1.5 memory planning and OOM handling.
+
+No ``sdm``, GPU or checkpoint needed: the model is replaced by a fake that raises
+``torch.cuda.OutOfMemoryError`` on demand.
+"""
+from __future__ import annotations
+
+import pathlib
+import sys
+import warnings
+
+import numpy as np
+import pytest
+import torch
+
+_PKG_DIR = pathlib.Path(__file__).resolve().parents[1]
+if str(_PKG_DIR) not in sys.path:
+    sys.path.insert(0, str(_PKG_DIR))
+
+import tabldm  # noqa: E402
+from tabldm.v1_5 import memory as mem  # noqa: E402
+
+DIMS = mem.ModelDims()  # the large model
+
+
+def _oom():
+    return torch.cuda.OutOfMemoryError("CUDA out of memory. fake")
+
+
+def test_estimate_matches_the_buffer_shape():
+    est = mem.estimate_fit(200_000, 500, DIMS, elem_bytes=2, n_members=16)
+    assert est["buffer_bytes"] == 200_000 * 504 * 256 * 2  # ~52 GB in bf16
+    fp32 = mem.estimate_fit(200_000, 500, DIMS, elem_bytes=4, n_members=16)
+    assert fp32["buffer_bytes"] == 2 * est["buffer_bytes"]
+    assert est["host_bytes"] == 16 * est["cache_bytes_per_member"]
+    assert mem.estimate_fit(1000, 10, DIMS, elem_bytes=2, n_members=1)["host_bytes"] == 0
+
+
+def test_plan_cuts_rows_before_columns_and_fits():
+    kwargs = dict(elem_bytes=2, n_members=16, estimator_batch_size=1, host_budget=None, min_rows=4096)
+    gpu = 40 * 2**30
+    rows, cols = mem.plan_context(200_000, 500, DIMS, gpu_budget=gpu, **kwargs)
+    assert cols == 500 and 4096 <= rows < 200_000
+    assert mem.estimate_fit(rows, cols, DIMS, elem_bytes=2, n_members=16)["gpu_bytes"] <= gpu
+    assert mem.estimate_fit(rows + 1, cols, DIMS, elem_bytes=2, n_members=16)["gpu_bytes"] > gpu
+    assert mem.plan_context(1000, 50, DIMS, gpu_budget=gpu, **kwargs) == (1000, 50)
+    rows, cols = mem.plan_context(200_000, 500, DIMS, gpu_budget=2**30, **kwargs)  # 4096 rows x 500 too big
+    assert cols < 500 and rows >= 4096
+    assert mem.estimate_fit(rows, cols, DIMS, elem_bytes=2, n_members=16)["gpu_bytes"] <= 2**30
+
+
+def test_plan_respects_the_host_budget():
+    rows, _ = mem.plan_context(
+        200_000, 500, DIMS, elem_bytes=2, n_members=16, estimator_batch_size=1,
+        gpu_budget=None, host_budget=8 * 2**30, min_rows=4096,
+    )
+    assert mem.estimate_fit(rows, 500, DIMS, elem_bytes=2, n_members=16)["host_bytes"] <= 8 * 2**30 < \
+        mem.estimate_fit(rows + 1, 500, DIMS, elem_bytes=2, n_members=16)["host_bytes"]
+
+
+def test_stratified_subsample_keeps_rare_classes():
+    rng = np.random.RandomState(0)
+    y = np.r_[np.zeros(9000, int), np.ones(990, int), np.full(10, 2)]
+    rng.shuffle(y)
+    keep = mem.stratified_subsample(y, 500, classification=True, seed=1)
+    assert len(keep) == 500 and len(set(keep)) == 500 and (np.diff(keep) > 0).all()
+    assert set(np.unique(y[keep])) == {0, 1, 2}
+    assert (y[keep] == 2).sum() >= 10 or (y[keep] == 2).sum() == (y == 2).sum()
+    assert np.array_equal(keep, mem.stratified_subsample(y, 500, classification=True, seed=1))
+
+
+def test_stratified_subsample_regression_and_edges():
+    y = np.random.RandomState(0).randn(5000)
+    keep = mem.stratified_subsample(y, 700, classification=False, seed=0)
+    assert len(keep) == 700
+    assert abs(np.median(y[keep]) - np.median(y)) < 0.2
+    assert np.array_equal(mem.stratified_subsample(y, 9999, classification=False, seed=0), np.arange(5000))
+    few = mem.stratified_subsample(np.arange(100), 10, classification=True, seed=0)  # 100 classes, 10 rows
+    assert len(few) == 10
+
+
+def test_resolve_amp_dtype_is_bf16_on_capable_cuda_only(monkeypatch):
+    cpu, cuda = torch.device("cpu"), torch.device("cuda")
+    assert mem.resolve_amp_dtype("auto", cpu) is None
+    assert mem.resolve_amp_dtype(None, cuda) is None
+    assert mem.resolve_amp_dtype("bfloat16", cpu) is torch.bfloat16
+    monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda *a, **k: True)
+    assert mem.resolve_amp_dtype("auto", cuda) is torch.bfloat16
+    monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda *a, **k: False)
+    assert mem.resolve_amp_dtype("auto", cuda) is None
+    with pytest.raises(ValueError):
+        mem.resolve_amp_dtype("int8", cpu)
+
+
+def test_run_with_oom_retry_lowers_until_it_fits_and_ignores_other_errors():
+    state = {"size": 8}
+
+    def run():
+        if state["size"] > 2:
+            raise _oom()
+        return state["size"]
+
+    def degrade(_):
+        state["size"] //= 2
+        return f"size={state['size']}"
+
+    assert mem.run_with_oom_retry(run, degrade, max_retries=5, cleanup=lambda: None) == 2
+
+    def boom():
+        raise KeyError("not an oom")
+
+    with pytest.raises(KeyError):
+        mem.run_with_oom_retry(boom, degrade, max_retries=5, cleanup=lambda: None)
+
+
+def test_run_with_oom_retry_gives_up_with_advice():
+    def always():
+        raise _oom()
+
+    with pytest.raises(mem.TabLDMOutOfMemoryError, match="n_estimators"):
+        mem.run_with_oom_retry(always, lambda _: None, max_retries=3, cleanup=lambda: None)
+    calls = []
+    with pytest.raises(mem.TabLDMOutOfMemoryError):
+        mem.run_with_oom_retry(always, lambda i: calls.append(i) or "step", max_retries=2, cleanup=lambda: None)
+    assert calls == [0, 1]
+
+
+def test_retry_runs_after_the_except_block_has_exited():
+    held = []
+
+    def run():
+        raise _oom()
+
+    def cleanup():
+        import sys
+
+        held.append(sys.exc_info()[0])  # no exception may be in flight during cleanup
+
+    with pytest.raises(mem.TabLDMOutOfMemoryError):
+        mem.run_with_oom_retry(run, lambda _: None, max_retries=1, cleanup=cleanup)
+    assert held == [None]
+
+
+# ---- the estimators, with a fake model ----
+class _FakeModel:
+    memory_config = {"cell_channels": 8, "num_icl_layers": 2, "icl_channels": 16, "num_icl_heads": 2}
+
+    def __init__(self, max_rows=None, max_batch=None, max_cols=None):
+        self.max_rows, self.max_batch, self.max_cols = max_rows, max_batch, max_cols
+        self.fits, self.cleared, self.predicted_cols = [], 0, []
+
+    def fit(self, x, y, num_estimators, estimator_batch_size, generator, **kwargs):
+        self.fits.append((x.shape, estimator_batch_size, kwargs))
+        if self.max_rows is not None and x.shape[0] > self.max_rows:
+            raise _oom()
+        if self.max_cols is not None and x.shape[1] > self.max_cols:
+            raise _oom()
+
+    def predict(self, table):
+        self.predicted_cols.append(table.shape[1])
+        if self.max_batch is not None and table.shape[0] > self.max_batch:
+            raise _oom()
+        return torch.arange(table.shape[0], dtype=torch.float32).unsqueeze(1).expand(-1, 5).contiguous()
+
+    def clear(self):
+        self.cleared += 1
+
+
+def _estimator(model, **kwargs):
+    kwargs.setdefault("recipe_mode", "matched")
+    kwargs.setdefault("max_context_rows", None)
+    est = tabldm.TabLDMv15Regressor(model_path="fake.ckpt", device="cpu", **kwargs)
+    est._build_model = lambda device, resolved: setattr(est, "model_", model)
+    est._to_table = lambda X, cat_columns, device: torch.as_tensor(X)
+    return est
+
+
+def _data(n=20_000, d=12):
+    rng = np.random.RandomState(0)
+    X = rng.randn(n, d).astype(np.float32)
+    return X, X[:, 0] + 0.1 * rng.randn(n)
+
+
+def test_fit_retries_with_fewer_rows_and_reports_it():
+    X, y = _data()
+    model = _FakeModel(max_rows=6000)
+    est = _estimator(model, min_context_rows=1000)
+    with pytest.warns(RuntimeWarning, match="reduced the context"):
+        est.fit(X, y)
+    report = est.memory_report_
+    assert report["rows_in"] == 20_000 and report["rows_used"] <= 6000
+    assert report["retry_steps"][:2] == ["chunk_memory_fraction=0.025", "chunk_memory_fraction=0.0125"]
+    assert any(step.startswith("context_rows") for step in report["retry_steps"])
+    assert model.cleared == len(report["retry_steps"])
+    assert report["amp_dtype"] is None  # CPU: float32
+
+
+def test_retry_mode_never_reduces_the_data():
+    X, y = _data()
+    est = _estimator(_FakeModel(max_rows=6000), memory_mode="retry")
+    with pytest.raises(mem.TabLDMOutOfMemoryError):
+        est.fit(X, y)
+
+
+def test_off_mode_lets_the_oom_through():
+    X, y = _data()
+    est = _estimator(_FakeModel(max_rows=6000), memory_mode="off")
+    with pytest.raises(torch.cuda.OutOfMemoryError):
+        est.fit(X, y)
+
+
+def test_columns_go_last_and_predict_uses_the_same_ones():
+    X, y = _data(n=3000, d=200)
+    model = _FakeModel(max_rows=-1)  # every fit fails: rows stay at the floor, columns run down
+    est = _estimator(model, min_context_rows=3000, max_oom_retries=30)
+    with pytest.raises(mem.TabLDMOutOfMemoryError):
+        est.fit(X, y)
+    shapes = [shape for shape, _, _ in model.fits]
+    assert shapes[0] == (3000, 200) and shapes[-1] == (3000, 32)
+    assert [s[1] for s in shapes] == sorted((s[1] for s in shapes), reverse=True)
+
+    model = _FakeModel(max_cols=100)
+    est = _estimator(model, min_context_rows=3000)
+    with pytest.warns(RuntimeWarning):
+        est.fit(X, y)
+    assert est.memory_report_["columns_used"] <= 100 and est.memory_report_["rows_used"] == 3000
+    assert len(est.col_index_) == est.memory_report_["columns_used"]
+    est.predict(X[:10])
+    assert model.predicted_cols == [len(est.col_index_)]
+
+    full = _estimator(_FakeModel(), min_context_rows=3000)
+    full.fit(X, y)
+    assert full.col_index_ is None  # nothing reduced: all columns are used
+
+
+def test_predict_halves_the_batch_on_oom_and_keeps_the_order():
+    X, y = _data(n=1000, d=4)
+    model = _FakeModel(max_batch=100)
+    est = _estimator(model, batch_size=800)
+    est.fit(X, y)
+    with pytest.warns(RuntimeWarning, match="batch_size=400"):
+        out = est.predict(np.zeros((1000, 4), dtype=np.float32))
+    assert out.shape == (1000,) and out.dtype == np.float32
+    # the fake numbers the rows of every chunk from 0, so chunk borders are visible: 100 rows each
+    assert np.array_equal(out[:100], np.arange(100)) and out[100] == 0 and len(model.predicted_cols) == 4 + 9
+
+
+def test_predict_gives_up_at_the_minimum_batch():
+    X, y = _data(n=300, d=4)
+    est = _estimator(_FakeModel(max_batch=10), batch_size=256)
+    est.fit(X, y)
+    with pytest.raises(mem.TabLDMOutOfMemoryError):
+        est.predict(np.zeros((300, 4), dtype=np.float32))
+
+
+def test_invalid_memory_arguments():
+    X, y = _data(n=50, d=3)
+    with pytest.raises(ValueError, match="memory_mode"):
+        _estimator(_FakeModel(), memory_mode="nope").fit(X, y)
+    with pytest.raises(ValueError, match="kv_cache_dtype"):
+        _estimator(_FakeModel(), kv_cache_dtype="int4").fit(X, y)
+
+
+def test_kv_cache_dtype_is_passed_to_the_model():
+    X, y = _data(n=50, d=3)
+    model = _FakeModel()
+    _estimator(model, kv_cache_dtype="fp8_per_head").fit(X, y)
+    assert model.fits[0][2] == {"kv_cache_dtype": "fp8_per_head"}
