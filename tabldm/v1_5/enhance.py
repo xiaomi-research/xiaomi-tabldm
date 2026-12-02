@@ -83,9 +83,12 @@ class ViewBuilder:
     the column typing.
     """
 
-    def __init__(self, views, cat_indices, merged_cat, random_state: int):
+    def __init__(self, views, cat_indices, merged_cat, random_state: int, onehot_columns=None):
         self.views = tuple(views)
         self.cat_indices = sorted({int(i) for i in cat_indices})
+        # Columns the one-hot view may expand; default the categorical ones. They differ when the
+        # categorical columns enter as numbers (matched recipe): expanded, but never typed categorical.
+        self.onehot_columns = self.cat_indices if onehot_columns is None else sorted({int(i) for i in onehot_columns})
         self.merged_cat = sorted({int(i) for i in merged_cat})
         self.random_state = int(random_state)
 
@@ -107,7 +110,7 @@ class ViewBuilder:
         return self
 
     def _fit_onehot(self, X: np.ndarray) -> None:
-        for c in self.cat_indices:
+        for c in self.onehot_columns:
             col = X[:, c]
             nan = np.isnan(col)
             levels = len(np.unique(col[~nan])) + (1 if nan.any() else 0)  # NaN counts as one level

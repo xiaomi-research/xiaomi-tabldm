@@ -90,8 +90,39 @@ def _read_int(path: str) -> Optional[int]:
         return None
 
 
+#: ``(limit file, usage file, stat file, stat key of the reclaimable page cache)`` per cgroup version.
+_CGROUPS = (
+    ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.current", "/sys/fs/cgroup/memory.stat", "inactive_file"),
+    (
+        "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+        "/sys/fs/cgroup/memory/memory.usage_in_bytes",
+        "/sys/fs/cgroup/memory/memory.stat",
+        "total_inactive_file",
+    ),
+)
+
+
+def _read_stat(path: str, key: str) -> int:
+    """One ``key value`` line of a cgroup ``memory.stat``; 0 when missing."""
+    try:
+        with open(path) as handle:
+            for line in handle:
+                name, _, value = line.partition(" ")
+                if name == key:
+                    return int(value)
+    except (OSError, ValueError):
+        pass
+    return 0
+
+
 def host_available_bytes() -> Optional[int]:
-    """Host memory available to this process, honouring a cgroup limit. ``None`` if unknown."""
+    """Host memory available to this process, honouring a cgroup limit. ``None`` if unknown.
+
+    The cgroup usage counter includes the page cache, which the kernel gives back on demand
+    (dataset and checkpoint reads, written results). That share, the ``inactive_file`` bytes of
+    ``memory.stat``, is not counted as used: otherwise a long-lived process sees its budget
+    shrink with every file it reads.
+    """
     available = None
     try:
         with open("/proc/meminfo") as handle:
@@ -101,13 +132,10 @@ def host_available_bytes() -> Optional[int]:
                     break
     except (OSError, ValueError):
         pass
-    for limit_path, used_path in (
-        ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.current"),  # cgroup v2
-        ("/sys/fs/cgroup/memory/memory.limit_in_bytes", "/sys/fs/cgroup/memory/memory.usage_in_bytes"),
-    ):
+    for limit_path, used_path, stat_path, cache_key in _CGROUPS:
         limit, used = _read_int(limit_path), _read_int(used_path)
         if limit is not None and used is not None and limit < 1 << 60:
-            room = max(limit - used, 0)
+            room = min(max(limit - used + _read_stat(stat_path, cache_key), 0), limit)
             available = room if available is None else min(available, room)
             break
     return available
@@ -152,8 +180,13 @@ def estimate_fit(
     n_members: int,
     estimator_batch_size: int = 1,
     kv_elem_bytes: Optional[int] = None,
+    cache_on_device: bool = False,
 ) -> dict:
-    """Estimated peak device bytes and host bytes of ``fit``, with the parts listed."""
+    """Estimated peak device bytes and host bytes of ``fit``, with the parts listed.
+
+    ``cache_on_device`` keeps every member's key/value cache on the device instead of the pinned
+    host memory.
+    """
     kv_elem_bytes = elem_bytes if kv_elem_bytes is None else kv_elem_bytes
     batch = max(1, min(int(estimator_batch_size or n_members), n_members))
     cells = n_rows * n_cols
@@ -165,9 +198,11 @@ def estimate_fit(
     kv_heads = dims.icl_heads if dims.icl_kv_heads is None else int(dims.icl_kv_heads)
     cache_per_member = n_rows * dims.icl_layers * kv_heads * head_dim * 2 * kv_elem_bytes
     # With several members the cache moves to pinned host memory; with one it stays on the device.
-    host = n_members * cache_per_member if n_members > 1 else 0
-    cache_on_device = cache_per_member if n_members == 1 else 0
-    gpu = int(buffer * BUFFER_SLACK) + raw + members + transient + cache_on_device
+    if n_members > 1 and not cache_on_device:
+        host, device_cache = n_members * cache_per_member, 0
+    else:
+        host, device_cache = 0, n_members * cache_per_member
+    gpu = int(buffer * BUFFER_SLACK) + raw + members + transient + device_cache
     return {
         "gpu_bytes": gpu,
         "host_bytes": host,
@@ -189,6 +224,7 @@ def plan_context(
     min_rows: int,
     min_cols: int = 32,
     kv_elem_bytes: Optional[int] = None,
+    cache_on_device: bool = False,
 ) -> tuple[int, int]:
     """Largest ``(rows, cols)`` not above the input that fits the budgets.
 
@@ -201,6 +237,7 @@ def plan_context(
         est = estimate_fit(
             rows, cols, dims, elem_bytes=elem_bytes, n_members=n_members,
             estimator_batch_size=estimator_batch_size, kv_elem_bytes=kv_elem_bytes,
+            cache_on_device=cache_on_device,
         )
         return (gpu_budget is None or est["gpu_bytes"] <= gpu_budget) and (
             host_budget is None or est["host_bytes"] <= host_budget
@@ -292,12 +329,22 @@ def chunk_fraction(fraction: Optional[float]):
 
 
 def release_memory() -> None:
-    """Collect garbage and return cached device blocks to the driver."""
+    """Collect garbage and return the cached device and pinned host blocks.
+
+    Freed pinned blocks stay in torch's host allocator for reuse and still count toward the
+    cgroup usage, so they would look like memory the next ``fit`` cannot have.
+    """
     import torch
 
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
+        empty_host_cache = getattr(torch._C, "_host_emptyCache", None)  # not in every torch build
+        if empty_host_cache is not None:
+            try:
+                empty_host_cache()
+            except Exception:  # noqa: BLE001 - a missing optimisation, never a failure
+                pass
 
 
 def is_oom(error: BaseException) -> bool:

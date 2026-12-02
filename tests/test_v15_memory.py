@@ -280,3 +280,87 @@ def test_kv_cache_dtype_is_passed_to_the_model():
     model = _FakeModel()
     _estimator(model, kv_cache_dtype="fp8_per_head").fit(X, y)
     assert model.fits[0][2] == {"kv_cache_dtype": "fp8_per_head"}
+
+
+def _fake_cgroup(tmp_path, monkeypatch, *, limit, used, inactive_file):
+    (tmp_path / "max").write_text(str(limit))
+    (tmp_path / "current").write_text(str(used))
+    (tmp_path / "stat").write_text(f"anon 1\ninactive_file {inactive_file}\nactive_file 5\n")
+    monkeypatch.setattr(
+        mem, "_CGROUPS", ((str(tmp_path / "max"), str(tmp_path / "current"), str(tmp_path / "stat"), "inactive_file"),)
+    )
+    monkeypatch.setattr("builtins.open", _meminfo_free(open))
+
+
+def _meminfo_free(real_open):
+    import io
+
+    def fake(path, *args, **kwargs):
+        if path == "/proc/meminfo":
+            return io.StringIO("MemAvailable: 900000000 kB\n")
+        return real_open(path, *args, **kwargs)
+
+    return fake
+
+
+def test_host_budget_does_not_count_reclaimable_page_cache(tmp_path, monkeypatch):
+    gib = 1 << 30
+    _fake_cgroup(tmp_path, monkeypatch, limit=51 * gib, used=48 * gib, inactive_file=30 * gib)
+    assert mem.host_available_bytes() == 33 * gib  # 51 - 48 + 30
+    _fake_cgroup(tmp_path, monkeypatch, limit=51 * gib, used=48 * gib, inactive_file=0)
+    assert mem.host_available_bytes() == 3 * gib
+    _fake_cgroup(tmp_path, monkeypatch, limit=51 * gib, used=10 * gib, inactive_file=60 * gib)
+    assert mem.host_available_bytes() == 51 * gib  # never above the limit
+
+
+def test_preflight_releases_cached_memory_before_cutting_rows(monkeypatch):
+    X, y = _data(n=20_000, d=12)
+    est = _estimator(_FakeModel(), memory_mode="auto")
+    free = {"bytes": 1 << 20}  # looks full until the caches are released
+    monkeypatch.setattr(mem, "host_available_bytes", lambda: free["bytes"])
+    released = []
+    monkeypatch.setattr(mem, "release_memory", lambda: (released.append(1), free.update(bytes=1 << 40)))
+    est.fit(X, y)
+    assert released and est.memory_report_["rows_used"] == 20_000
+    assert not est.memory_report_["preflight_reduced"]
+
+
+def test_clear_returns_cached_blocks_unless_memory_mode_is_off(monkeypatch):
+    calls = []
+    monkeypatch.setattr(mem, "release_memory", lambda: calls.append(1))
+    est = _estimator(_FakeModel())
+    est.clear()
+    assert calls == [1]
+    est = _estimator(_FakeModel(), memory_mode="off")
+    est.clear()
+    assert calls == [1]
+
+
+def test_estimate_moves_the_cache_between_host_and_device():
+    dims = mem.ModelDims()
+    kw = dict(elem_bytes=2, n_members=16, estimator_batch_size=1)
+    host = mem.estimate_fit(30_000, 9, dims, **kw)
+    dev = mem.estimate_fit(30_000, 9, dims, cache_on_device=True, **kw)
+    assert host["host_bytes"] == 16 * host["cache_bytes_per_member"] and dev["host_bytes"] == 0
+    assert dev["gpu_bytes"] - host["gpu_bytes"] == host["host_bytes"]
+
+
+def test_short_host_memory_keeps_the_cache_on_the_device_instead_of_cutting_rows(monkeypatch):
+    X, y = _data(n=20_000, d=12)
+    model = _FakeModel()
+    est = _estimator(model, n_estimators=8)
+    monkeypatch.setattr(mem, "host_available_bytes", lambda: 1 << 20)  # nearly none
+    monkeypatch.setattr(mem, "gpu_free_bytes", lambda device: 1 << 40)  # plenty
+    monkeypatch.setattr(mem, "release_memory", lambda: None)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        est.fit(X, y)
+    report = est.memory_report_
+    assert report["kv_cache_on_device"] and report["rows_used"] == 20_000
+    assert model.fits[-1][2].get("offload_cache") is False
+
+
+def test_cache_goes_back_to_the_host_when_the_device_runs_out():
+    est = _estimator(_FakeModel())
+    state = {"cache_on_device": True, "est_bs": 1, "chunk_fraction": None, "rows": 100, "cols": 5}
+    assert est._degrade_step(state) == "kv_cache=host" and state["cache_on_device"] is False

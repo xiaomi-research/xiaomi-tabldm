@@ -297,6 +297,9 @@ class ICLModel(Model):
 
         callbacks = () if callbacks is None else callbacks
         kv_cache_dtype = kwargs.pop("kv_cache_dtype", None)
+        # tabldm: ``offload_cache=False`` keeps the key/value cache on the device even with several
+        # estimators, for when the host memory is the scarce one.
+        offload_cache_override = kwargs.pop("offload_cache", None)
 
         self.clear()
 
@@ -324,6 +327,7 @@ class ICLModel(Model):
             x.is_cuda
             and len(contexts) > 1
             and not torch.cuda.get_device_properties(x.device).is_integrated
+            and offload_cache_override is not False
         )
         if offload_cache:
             set_pinned_max_round_threshold(mb=1)

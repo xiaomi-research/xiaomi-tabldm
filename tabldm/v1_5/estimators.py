@@ -24,9 +24,16 @@ Differences from the v1 estimators, all forced by the model line:
 * The inference recipe is chosen with ``recipe_mode`` (``"official"`` or ``"matched"``, see
   :data:`tabldm.v1_5.model.config.RECIPES`). Any knob the recipe pins can be overridden by
   passing it explicitly.
-* ``fit(X, y)`` takes a numeric array. Columns listed in ``cat_indices`` hold 0-based integer
-  codes and enter as the categorical stype; with ``low_cardinality="infer"`` numerical columns
-  with 2 to 3 distinct train values are typed categorical too.
+* ``fit(X, y)`` takes a DataFrame or an array that may hold numbers, NaN, ``inf``, strings,
+  bool, datetime and numeric strings; ``preprocess="auto"`` (default) types the columns and
+  encodes them, see :mod:`tabldm.v1_5.preprocess`. ``cat_indices`` (positions, or names for a
+  DataFrame) force columns to categorical. Categorical columns enter the model's categorical
+  stype with the ``official`` recipe and as ordinal numbers with ``matched`` (whose training never
+  saw the categorical path). With ``low_cardinality="infer"`` numerical columns with 2 to 3
+  distinct train values are typed categorical too. Missing numbers stay NaN (the model handles
+  them); unseen categories become missing; classification labels can be any sortable values and
+  ``classes_`` holds them. ``preprocess="off"`` keeps the old contract: a numeric array, with
+  ``cat_indices`` holding 0-based integer codes (a negative code is missing).
 * Inference is single process, so ``n_jobs``, ``kv_cache`` and ``offload_mode`` do not exist
   here. ``fit`` and ``predict`` run under ``torch.autocast`` with ``amp_dtype="auto"``, which is
   bfloat16 on a CUDA device that supports it and float32 otherwise. Pass ``None`` for float32
@@ -69,7 +76,14 @@ from tabldm.v1_5.enhance import (
     validate_enhance_options,
 )
 from tabldm.v1_5.model.config import RECIPES
+from tabldm.v1_5.preprocess import (
+    TabularPreprocessor,
+    _to_frame,
+    clean_regression_target,
+    encode_classification_target,
+)
 
+_PREPROCESS_MODES = ("auto", "off")
 _MEMORY_MODES = ("off", "retry", "auto")
 _MIN_PREDICT_BATCH = 64
 _DEFAULT_CHUNK_FRACTION = 0.05
@@ -102,7 +116,8 @@ class _TabLDMv15Base(BaseEstimator):
         min_context_rows: int = 4096,
         chunk_memory_fraction: Optional[float] = None,
         kv_cache_dtype: Optional[str] = None,
-        enhance: bool = True,
+        preprocess: str = "off",
+        enhance: bool = False,
         enhance_binary: str = "none",
         enhance_multiclass: str = "multiview_deadzone",
         enhance_views: Sequence[str] = DEFAULT_VIEWS,
@@ -129,6 +144,7 @@ class _TabLDMv15Base(BaseEstimator):
         self.min_context_rows = min_context_rows
         self.chunk_memory_fraction = chunk_memory_fraction
         self.kv_cache_dtype = kv_cache_dtype
+        self.preprocess = preprocess
         self.enhance = enhance
         self.enhance_binary = enhance_binary
         self.enhance_multiclass = enhance_multiclass
@@ -202,7 +218,7 @@ class _TabLDMv15Base(BaseEstimator):
         trains all-numerical tables, so the categorical cell path is untrained and must not be
         activated.
         """
-        cat_columns = {int(i) for i in (self.cat_indices or [])}
+        cat_columns = {int(i) for i in self.cat_indices_}
         if col_index is not None:  # ``X`` holds only these original columns
             cat_columns = {new for new, old in enumerate(col_index) if int(old) in cat_columns}
         if low_cardinality == "infer":
@@ -250,16 +266,21 @@ class _TabLDMv15Base(BaseEstimator):
     def _preflight(self, state: dict, dims, elem: int, n_members: int, cap_cols: int, device) -> dict:
         """Compare the estimated peak of ``fit`` with the free memory; in ``auto`` mode shrink
         ``state`` (rows first, then columns) until it fits. Returns the estimate."""
-        gpu_free = mem.gpu_free_bytes(device)
-        host_free = mem.host_available_bytes()
-        gpu_budget = None if gpu_free is None else int(gpu_free * mem.GPU_BUDGET_FRACTION)
-        host_budget = None if host_free is None else int(host_free * mem.HOST_BUDGET_FRACTION)
         kv_elem = 1 if self.kv_cache_dtype == "fp8_per_head" else elem
 
-        def estimate(rows: int, cols: int) -> dict:
+        def budgets() -> tuple:
+            gpu_free = mem.gpu_free_bytes(device)
+            host_free = mem.host_available_bytes()
+            return (
+                None if gpu_free is None else int(gpu_free * mem.GPU_BUDGET_FRACTION),
+                None if host_free is None else int(host_free * mem.HOST_BUDGET_FRACTION),
+            )
+
+        def estimate(rows: int, cols: int, on_device: Optional[bool] = None) -> dict:
             return mem.estimate_fit(
                 rows, min(cols, cap_cols), dims, elem_bytes=elem, n_members=n_members,
                 estimator_batch_size=state["est_bs"], kv_elem_bytes=kv_elem,
+                cache_on_device=state["cache_on_device"] if on_device is None else on_device,
             )
 
         def over(est: dict) -> bool:
@@ -267,17 +288,36 @@ class _TabLDMv15Base(BaseEstimator):
                 host_budget is not None and est["host_bytes"] > host_budget
             )
 
+        gpu_budget, host_budget = budgets()
         est = estimate(state["rows"], state["cols"])
+        if over(est):
+            # Blocks cached by earlier fits in this process count as used but can be reused:
+            # give them back and measure again before cutting any data.
+            mem.release_memory()
+            gpu_budget, host_budget = budgets()
         state["gpu_budget"], state["host_budget"] = gpu_budget, host_budget
         if over(est):
-            if self.memory_mode == "auto":
+            # Lossless first: with the host memory short and the device roomy, keep the key/value
+            # cache on the device. Same result, no rows dropped.
+            if n_members > 1 and not over(estimate(state["rows"], state["cols"], True)):
+                state["cache_on_device"] = True
+                est = estimate(state["rows"], state["cols"])
+            elif self.memory_mode == "auto":
                 effective = min(state["cols"], cap_cols)
-                rows, cols = mem.plan_context(
-                    state["rows"], effective, dims, elem_bytes=elem, n_members=n_members,
-                    estimator_batch_size=state["est_bs"], gpu_budget=gpu_budget,
-                    host_budget=host_budget, min_rows=int(self.min_context_rows), kv_elem_bytes=kv_elem,
-                )
-                state["rows"] = rows
+                plans = [
+                    (
+                        mem.plan_context(
+                            state["rows"], effective, dims, elem_bytes=elem, n_members=n_members,
+                            estimator_batch_size=state["est_bs"], gpu_budget=gpu_budget,
+                            host_budget=host_budget, min_rows=int(self.min_context_rows),
+                            kv_elem_bytes=kv_elem, cache_on_device=on_device,
+                        ),
+                        on_device,
+                    )
+                    for on_device in ((False, True) if n_members > 1 else (False,))
+                ]
+                (rows, cols), on_device = max(plans, key=lambda plan: plan[0])  # most rows; host on a tie
+                state["rows"], state["cache_on_device"] = rows, on_device
                 if cols < effective:
                     state["cols"] = cols
                 est = estimate(state["rows"], state["cols"])
@@ -303,6 +343,9 @@ class _TabLDMv15Base(BaseEstimator):
         Lossless steps first (they do not change the prediction), then, in ``auto`` mode, the
         lossy ones.
         """
+        if state["cache_on_device"]:  # the device itself ran out: the cache goes back to the host
+            state["cache_on_device"] = False
+            return "kv_cache=host"
         if state["est_bs"] != 1:
             state["est_bs"] = 1
             return "estimator_batch_size=1"
@@ -323,7 +366,58 @@ class _TabLDMv15Base(BaseEstimator):
         return None
 
     # ---- sklearn protocol ----
+    # ---- input preprocessing ----
+    def _prepare(self, X, y):
+        """Preprocess a train table: ``(numeric X, encoded y)``. Sets ``prep_`` and the cat indices."""
+        if self.preprocess not in _PREPROCESS_MODES:
+            raise ValueError(f"Unknown preprocess {self.preprocess!r}. Use one of {_PREPROCESS_MODES}.")
+        self.prep_ = None
+        self.label_classes_ = None
+        if self.preprocess == "off":
+            self.cat_indices_ = [int(i) for i in (self.cat_indices or [])]
+            self.onehot_indices_ = list(self.cat_indices_)
+            X = np.asarray(X)
+            self._n_features_raw_ = X.shape[1] if X.ndim == 2 else None
+            return X, np.asarray(y)
+        frame = _to_frame(X)
+        n_rows = len(frame)
+        if self._task == "classification":
+            y_enc, classes, valid = encode_classification_target(y)
+            self.label_classes_ = classes
+        else:
+            y_enc, valid = clean_regression_target(y)
+        if len(valid) != n_rows:
+            raise ValueError(f"X and y have different lengths: {n_rows} != {len(valid)}.")
+        if not valid.all():
+            frame = frame.iloc[np.flatnonzero(valid)]
+        as_numeric = self.recipe_mode == "matched"
+        prep = TabularPreprocessor(self.cat_indices, "numeric" if as_numeric else "stype")
+        Xn = prep.fit_transform(frame)
+        self.prep_ = prep
+        self.cat_indices_ = list(prep.cat_out_)
+        self.onehot_indices_ = list(prep.categorical_out_)
+        self._n_features_raw_ = len(prep.columns_in_)
+        return Xn, y_enc
+
+    def _transform_X(self, X) -> np.ndarray:
+        if getattr(self, "prep_", None) is not None:
+            return self.prep_.transform(X)
+        return np.asarray(X)
+
+    def _finalize(self) -> None:
+        """After a fit: sklearn attributes in the caller's terms (original columns, original labels)."""
+        if self._n_features_raw_ is not None:
+            self.n_features_in_ = self._n_features_raw_
+        if self._task == "classification" and self.label_classes_ is not None:
+            self.classes_ = self.label_classes_[np.asarray(self._model_classes_, dtype=np.int64)]
+
     def fit(self, X, y):
+        X, y = self._prepare(X, y)
+        self._fit_core(X, y)
+        self._finalize()
+        return self
+
+    def _fit_core(self, X, y):
         import torch
 
         if not self.model_path:
@@ -344,6 +438,9 @@ class _TabLDMv15Base(BaseEstimator):
         classification = self._task == "classification"
         if self.memory_mode != "off" and device.type == "cuda":
             mem.configure_allocator()
+            # Blocks that earlier fits in this process left in the allocators are still counted as
+            # used by the cgroup: return them before the budget is measured.
+            mem.release_memory()
         rows_in = X.shape[0]
 
         # Subsample the context when the recipe caps it; None keeps the whole training split.
@@ -361,7 +458,7 @@ class _TabLDMv15Base(BaseEstimator):
         cap_cols = int(resolved["feature_cap"])
         state = {
             "rows": X.shape[0], "cols": X.shape[1], "est_bs": self.estimator_batch_size,
-            "chunk_fraction": self.chunk_memory_fraction, "steps": [],
+            "chunk_fraction": self.chunk_memory_fraction, "steps": [], "cache_on_device": False,
         }
         estimate = None
         if self.memory_mode != "off":
@@ -391,13 +488,15 @@ class _TabLDMv15Base(BaseEstimator):
                 )
             x_table = self._to_table(Xa, self.cat_columns_, device)
             if classification:
-                self.classes_ = np.unique(ya)
+                self.classes_ = self._model_classes_ = np.unique(ya)
             y_tensor = torch.from_numpy(ya.reshape(-1, 1)).to(device)  # classification: categorical
             # Deterministic per-seed ensembling (column permutations, ECOC codebook). The generator
             # must live on the data device: sdm draws with device=<tensor device>, and torch rejects
             # a generator on another one.
             generator = torch.Generator(device=device).manual_seed(self.random_state)
             extra = {} if self.kv_cache_dtype is None else {"kv_cache_dtype": self.kv_cache_dtype}
+            if state["cache_on_device"]:
+                extra["offload_cache"] = False
             with self._autocast(device), mem.chunk_fraction(state["chunk_fraction"]):
                 self.model_.fit(
                     x=x_table,
@@ -436,6 +535,7 @@ class _TabLDMv15Base(BaseEstimator):
             "n_estimators": n_members,
             "estimator_batch_size": state["est_bs"],
             "chunk_memory_fraction": state["chunk_fraction"],
+            "kv_cache_on_device": state["cache_on_device"],
             "preflight_reduced": (rows_planned, cols_planned) != (X.shape[0], self.n_features_in_),
             "retry_steps": list(state["steps"]),
             "estimate_gpu_bytes": None if estimate is None else estimate["gpu_bytes"],
@@ -460,7 +560,7 @@ class _TabLDMv15Base(BaseEstimator):
 
         if not hasattr(self, "model_"):
             raise RuntimeError("This estimator is not fitted yet; call fit first.")
-        X = np.asarray(X)
+        X = self._transform_X(X)
         if getattr(self, "col_index_", None) is not None:
             X = X[:, self.col_index_]
         device = self._resolve_device()
@@ -481,7 +581,7 @@ class _TabLDMv15Base(BaseEstimator):
                         # sdm aligns ensemble members by name and keeps the first member's shuffled class
                         # order. Restore the sklearn contract before dropping the column metadata.
                         columns = list(out.columns[Stype.numerical])
-                        expected = [str(value) for value in self.classes_]
+                        expected = [str(value) for value in self._model_classes_]
                         if len(columns) != len(expected) or set(columns) != set(expected):
                             raise ValueError(f"Output columns {columns} do not match classes_ {expected}")
                         if columns != expected:
@@ -517,6 +617,8 @@ class _TabLDMv15Base(BaseEstimator):
         if model is not None:
             model.clear()
             del self.model_
+        if self.memory_mode != "off":
+            mem.release_memory()  # the pinned key/value blocks go back to the system, not the pool
 
 
 class TabLDMv15Classifier(ClassifierMixin, _TabLDMv15Base):
@@ -549,9 +651,12 @@ class TabLDMv15Classifier(ClassifierMixin, _TabLDMv15Base):
 
     def fit(self, X, y):
         self._views_ = None
+        X, y = self._prepare(X, y)
         self._enhance_method_ = method = self._enhance_method(y)
         if method is None:
-            return super().fit(X, y)
+            self._fit_core(X, y)
+            self._finalize()
+            return self
         if not self.model_path:
             raise ValueError("model_path is required: v1.5 checkpoints are local files and are not downloaded.")
         X = np.asarray(X, dtype=np.float64)
@@ -563,24 +668,28 @@ class TabLDMv15Classifier(ClassifierMixin, _TabLDMv15Base):
         resolved = self._resolved()
         self.n_features_in_ = X.shape[1]
         self.classes_, counts = np.unique(y, return_counts=True)
+        self._model_classes_ = self.classes_
         self.prior_ = counts / counts.sum()  # train class frequencies, classes_ order
         # Columns typed categorical by the model are resolved once on the original table and kept
         # fixed, so a view changes the values of the other columns only, never the typing.
         merged_cat = self._resolve_cat_columns(X, resolved["low_cardinality"])
-        self._views_ = ViewBuilder(self._enhance_views_, self.cat_indices or [], merged_cat, self.random_state).fit(X)
+        self._views_ = ViewBuilder(
+            self._enhance_views_, self.cat_indices_, merged_cat, self.random_state, onehot_columns=self.onehot_indices_
+        ).fit(X)
         self._X_context_, self._y_context_ = X, y
         self.view_memory_reports_ = {}
+        self._finalize()
         return self
 
     def _view_estimator(self, view: str, cat_columns) -> "TabLDMv15Classifier":
         params = self.get_params()
-        params.update(enhance=False, cat_indices=list(cat_columns))
+        params.update(enhance=False, preprocess="off", cat_indices=list(cat_columns))
         if view != "v0":  # the typing was resolved on the original table; do not infer it again
             params["low_cardinality"] = "off"
         return TabLDMv15Classifier(**params)
 
     def _predict_proba_enhanced(self, X) -> np.ndarray:
-        X = np.asarray(X, dtype=np.float64)
+        X = np.asarray(self._transform_X(X), dtype=np.float64)
         probas = []
         for view in self._views_.views:
             x_train, cat = self._views_.transform(view, self._X_context_)
@@ -589,9 +698,9 @@ class TabLDMv15Classifier(ClassifierMixin, _TabLDMv15Base):
             try:
                 estimator.fit(x_train, self._y_context_)
                 p = estimator.predict_proba(x_test)
-                if p.shape[1] != len(self.classes_) or not np.array_equal(estimator.classes_, self.classes_):
+                if p.shape[1] != len(self.classes_) or not np.array_equal(estimator.classes_, self._model_classes_):
                     raise RuntimeError(
-                        f"View {view!r} saw classes {estimator.classes_.tolist()}, expected {self.classes_.tolist()}; "
+                        f"View {view!r} saw classes {estimator.classes_.tolist()}, expected {self._model_classes_.tolist()}; "
                         "a memory-mode context reduction dropped a class."
                     )
                 self.view_memory_reports_[view] = estimator.memory_report_
