@@ -135,7 +135,7 @@ class ViewBuilder:
         """``(table, categorical column indices)`` of ``view`` for the table ``X``."""
         X = np.asarray(X, dtype=np.float64)
         if view == "v0":
-            return X, list(self.cat_indices)
+            return X, list(self.merged_cat)
         if view == "v2":
             out = X.copy()
             if self.quantile_ is not None:

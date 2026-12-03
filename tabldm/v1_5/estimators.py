@@ -113,7 +113,7 @@ class _TabLDMv15Base(BaseEstimator):
         amp_dtype: Optional[str] = "auto",
         memory_mode: str = "auto",
         max_oom_retries: int = 10,
-        min_context_rows: int = 4096,
+        min_context_rows: int = 10240,
         chunk_memory_fraction: Optional[float] = None,
         kv_cache_dtype: Optional[str] = None,
         preprocess: str = "off",
@@ -357,7 +357,7 @@ class _TabLDMv15Base(BaseEstimator):
             return None
         min_rows = min(int(self.min_context_rows), state["rows"])
         if state["rows"] > min_rows:
-            state["rows"] = max(min_rows, int(state["rows"] * 0.7))
+            state["rows"] = max(min_rows, int(state["rows"] * 0.8))
             return f"context_rows={state['rows']}"
         min_cols = min(32, state["cols"])
         if state["cols"] > min_cols:
@@ -432,6 +432,15 @@ class _TabLDMv15Base(BaseEstimator):
             raise ValueError(f"X must be 2-dimensional, got shape {X.shape}.")
         if len(X) != len(y):
             raise ValueError(f"X and y have different lengths: {len(X)} != {len(y)}.")
+        if self._task == "regression":
+            # The core never edits the data: a non-finite target would corrupt the target
+            # Standardize. preprocess="auto" drops such rows (with a warning) before this point.
+            y = np.asarray(y, dtype=np.float64)
+            if not np.isfinite(y).all():
+                raise ValueError(
+                    f"y has {int((~np.isfinite(y)).sum())} non-finite value(s) (NaN or inf). "
+                    "Remove them, or use preprocess='auto' to drop those rows."
+                )
         resolved = self._resolved()
         self.n_features_in_ = X.shape[1]
         device = self._resolve_device()
@@ -446,8 +455,10 @@ class _TabLDMv15Base(BaseEstimator):
         # Subsample the context when the recipe caps it; None keeps the whole training split.
         cap = resolved["max_context_rows"]
         if cap and X.shape[0] > cap:
-            rng = np.random.RandomState(self.random_state)
-            keep = rng.choice(X.shape[0], size=int(cap), replace=False)
+            if classification:  # stratified, so a rare class is not dropped by the cut
+                keep = mem.stratified_subsample(y, int(cap), classification=True, seed=self.random_state)
+            else:
+                keep = np.random.RandomState(self.random_state).choice(X.shape[0], size=int(cap), replace=False)
             X, y = X[keep], y[keep]
         y = y.astype(np.int64) if classification else np.ascontiguousarray(y, dtype=np.float32)
 
@@ -608,7 +619,8 @@ class _TabLDMv15Base(BaseEstimator):
                 retries += 1
                 warnings.warn(f"Out of device memory in predict; retrying with batch_size={batch}.", RuntimeWarning, stacklevel=2)
         if result is None:  # no rows
-            return np.empty((0, 0), dtype=np.float32)
+            width = len(self._model_classes_) if self._task == "classification" else 0
+            return np.empty((0, width), dtype=np.float32)
         return result  # [N, K] or [N, Q]
 
     def clear(self) -> None:
@@ -640,19 +652,21 @@ class TabLDMv15Classifier(ClassifierMixin, _TabLDMv15Base):
 
     _task = "classification"
 
-    def _enhance_method(self, y) -> Optional[str]:
-        """The enhancement method for the number of classes in ``y``; ``None`` for the plain model."""
+    def _enhance_method(self, n_classes: int) -> Optional[str]:
+        """The enhancement method for ``n_classes``; ``None`` for the plain model."""
         self._enhance_views_ = validate_enhance_options(self.enhance_binary, self.enhance_multiclass, self.enhance_views)
         if not self.enhance:
             return None
-        if len(np.unique(y)) <= 2:
+        if n_classes <= 2:
             return None if self.enhance_binary == "none" else self.enhance_binary
         return self.enhance_multiclass
 
     def fit(self, X, y):
         self._views_ = None
         X, y = self._prepare(X, y)
-        self._enhance_method_ = method = self._enhance_method(y)
+        y = np.asarray(y)
+        classes, counts = np.unique(y, return_counts=True)  # the only label pass of the enhanced path
+        self._enhance_method_ = method = self._enhance_method(len(classes))
         if method is None:
             self._fit_core(X, y)
             self._finalize()
@@ -660,15 +674,13 @@ class TabLDMv15Classifier(ClassifierMixin, _TabLDMv15Base):
         if not self.model_path:
             raise ValueError("model_path is required: v1.5 checkpoints are local files and are not downloaded.")
         X = np.asarray(X, dtype=np.float64)
-        y = np.asarray(y)
         if X.ndim != 2:
             raise ValueError(f"X must be 2-dimensional, got shape {X.shape}.")
         if len(X) != len(y):
             raise ValueError(f"X and y have different lengths: {len(X)} != {len(y)}.")
         resolved = self._resolved()
         self.n_features_in_ = X.shape[1]
-        self.classes_, counts = np.unique(y, return_counts=True)
-        self._model_classes_ = self.classes_
+        self.classes_ = self._model_classes_ = classes
         self.prior_ = counts / counts.sum()  # train class frequencies, classes_ order
         # Columns typed categorical by the model are resolved once on the original table and kept
         # fixed, so a view changes the values of the other columns only, never the typing.
@@ -683,13 +695,15 @@ class TabLDMv15Classifier(ClassifierMixin, _TabLDMv15Base):
 
     def _view_estimator(self, view: str, cat_columns) -> "TabLDMv15Classifier":
         params = self.get_params()
-        params.update(enhance=False, preprocess="off", cat_indices=list(cat_columns))
-        if view != "v0":  # the typing was resolved on the original table; do not infer it again
-            params["low_cardinality"] = "off"
+        # The typing was resolved once on the original table (``cat_columns`` is final for every
+        # view): the member never infers it again.
+        params.update(enhance=False, preprocess="off", cat_indices=list(cat_columns), low_cardinality="off")
         return TabLDMv15Classifier(**params)
 
     def _predict_proba_enhanced(self, X) -> np.ndarray:
         X = np.asarray(self._transform_X(X), dtype=np.float64)
+        if len(X) == 0:  # nothing to predict (and prior matching needs n_test > 0)
+            return np.empty((0, len(self.classes_)), dtype=np.float32)
         probas = []
         for view in self._views_.views:
             x_train, cat = self._views_.transform(view, self._X_context_)

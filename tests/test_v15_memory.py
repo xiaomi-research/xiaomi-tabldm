@@ -364,3 +364,17 @@ def test_cache_goes_back_to_the_host_when_the_device_runs_out():
     est = _estimator(_FakeModel())
     state = {"cache_on_device": True, "est_bs": 1, "chunk_fraction": None, "rows": 100, "cols": 5}
     assert est._degrade_step(state) == "kv_cache=host" and state["cache_on_device"] is False
+
+
+def test_context_rows_step_shrinks_by_0_8_down_to_the_floor():
+    est = _estimator(_FakeModel(), min_context_rows=10_000)
+    state = {"cache_on_device": False, "est_bs": 1, "chunk_fraction": 0.0125, "rows": 20_000, "cols": 5}
+    steps = []
+    while (step := est._degrade_step(state)) is not None:
+        steps.append(step)
+    assert steps == ["context_rows=16000", "context_rows=12800", "context_rows=10240", "context_rows=10000"]
+    assert state["rows"] == 10_000
+
+
+def test_the_default_context_floor_is_10240_rows():
+    assert _estimator(_FakeModel()).min_context_rows == 10_240

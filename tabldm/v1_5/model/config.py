@@ -193,7 +193,7 @@ RECIPES: dict[str, dict] = {
         "recipe_mode": "matched",
         "n_estimators": 32,
         "feature_cap": 100,
-        "max_context_rows": 10_000,
+        "max_context_rows": 100_000,
         "low_cardinality": "off",
         "feat_shuffle_method": "random",
     },
