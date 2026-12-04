@@ -46,7 +46,8 @@ Differences from the v1 estimators, all forced by the model line:
   in ``memory_report_`` and raised as a warning. The default only acts on inputs that would
   otherwise run out of memory.
 
-* ``enhance`` (classifier only, default off) switches on inference-time enhancement, with a
+* ``enhance`` (classifier only; the regressor ignores it, so the option is harmless there)
+  switches on inference-time enhancement, with a
   different method for two classes (``enhance_binary``) and for more (``enhance_multiclass``);
   see :mod:`tabldm.v1_5.enhance`. The default multiclass method runs the model on three input
   views (original, quantile-normalised, one-hot) and merges them by a geometric mean, then
@@ -117,7 +118,7 @@ class _TabLDMv15Base(BaseEstimator):
         chunk_memory_fraction: Optional[float] = None,
         kv_cache_dtype: Optional[str] = None,
         preprocess: str = "off",
-        enhance: bool = False,
+        enhance: bool = True,
         enhance_binary: str = "none",
         enhance_multiclass: str = "multiview_deadzone",
         enhance_views: Sequence[str] = DEFAULT_VIEWS,
@@ -760,14 +761,12 @@ class TabLDMv15Classifier(ClassifierMixin, _TabLDMv15Base):
 
 
 class TabLDMv15Regressor(RegressorMixin, _TabLDMv15Base):
-    """v1.5 regressor. Predicts from the 999 output quantiles."""
+    """v1.5 regressor. Predicts from the 999 output quantiles.
+
+    ``enhance`` is a classifier-only option; the regressor ignores it.
+    """
 
     _task = "regression"
-
-    def fit(self, X, y):
-        if self.enhance:
-            raise ValueError("enhance is only available for the classifier.")
-        return super().fit(X, y)
 
     def predict(self, X, output_type: str = "mean"):
         """``"mean"`` or ``"median"`` over the predicted quantiles, in the target's own scale."""

@@ -50,6 +50,46 @@ def test_estimate_matches_the_buffer_shape():
     assert mem.estimate_fit(1000, 10, DIMS, elem_bytes=2, n_members=1)["host_bytes"] == 0
 
 
+def test_cache_has_a_column_block_term():
+    # row_embedding.col_block caches one inducing-point block per column and layer: K and V,
+    # 4 blocks of 128 inducing points, 4 heads of 64 channels each, bf16.
+    per_column = 4 * 128 * 4 * 64 * 2 * 2
+    narrow = mem.estimate_fit(1000, 10, DIMS, elem_bytes=2, n_members=16)
+    wide = mem.estimate_fit(1000, 20, DIMS, elem_bytes=2, n_members=16)
+    assert wide["cache_bytes_per_member"] - narrow["cache_bytes_per_member"] == 10 * per_column
+    assert narrow["host_bytes"] == 16 * narrow["cache_bytes_per_member"]
+
+
+def test_column_block_cache_ignores_rows_while_the_icl_cache_follows_them():
+    per_row = 24 * 2 * 64 * 2 * 2  # icl_layers x kv_heads x head_dim x K and V, bf16
+    short = mem.estimate_fit(1000, 50, DIMS, elem_bytes=2, n_members=1)
+    tall = mem.estimate_fit(3000, 50, DIMS, elem_bytes=2, n_members=1)
+    assert tall["cache_bytes_per_member"] - short["cache_bytes_per_member"] == 2000 * per_row
+
+
+def test_model_dims_reads_the_row_embedding_shape_from_the_config():
+    dims = mem.ModelDims.from_config(
+        {"num_embedding_layers": 6, "num_embedding_heads": 8, "num_inducing_points": 64}
+    )
+    assert (dims.embed_layers, dims.embed_heads, dims.inducing_points) == (6, 8, 64)
+    default = mem.ModelDims.from_config({})
+    assert (default.embed_layers, default.embed_heads, default.inducing_points) == (4, 4, 128)
+
+
+def test_plan_cuts_columns_because_of_the_column_block_cache():
+    per_column = 4 * 128 * 4 * 64 * 2 * 2
+    row_at_floor = 4096 * 24 * 2 * 64 * 2 * 2
+    budget = 16 * (row_at_floor + 500 * per_column) - 1  # one byte short of the full width at the floor
+    rows, cols = mem.plan_context(
+        200_000, 500, DIMS, elem_bytes=2, n_members=16, estimator_batch_size=1,
+        gpu_budget=None, host_budget=budget, min_rows=4096,
+    )
+    assert cols < 500 and 4096 < rows < 200_000  # columns cut, then rows bought back
+    assert mem.estimate_fit(rows, cols, DIMS, elem_bytes=2, n_members=16)["host_bytes"] <= budget
+    # Counting only the row cache, the full width would have looked affordable.
+    assert 16 * row_at_floor <= budget
+
+
 def test_plan_cuts_rows_before_columns_and_fits():
     kwargs = dict(elem_bytes=2, n_members=16, estimator_batch_size=1, host_budget=None, min_rows=4096)
     gpu = 40 * 2**30
@@ -378,3 +418,16 @@ def test_context_rows_step_shrinks_by_0_8_down_to_the_floor():
 
 def test_the_default_context_floor_is_10240_rows():
     assert _estimator(_FakeModel()).min_context_rows == 10_240
+
+
+def test_regressor_ignores_enhance():
+    X, y = _data(n=50, d=3)
+    model = _FakeModel()
+    est = _estimator(model, enhance=True)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # silently ignored: no warning either
+        est.fit(X, y)
+    assert len(model.fits) == 1
+    plain = _estimator(_FakeModel())
+    plain.fit(X, y)
+    assert np.array_equal(est.predict(X), plain.predict(X))

@@ -21,7 +21,10 @@ tensor shapes; they ignore allocator fragmentation, which is why a closed-loop r
 Where the memory goes (``fit``, per ensemble member): the cell-embedding buffer
 ``[rows, readout + cols, cell_channels]`` is allocated whole, so it dominates. At 200k rows x
 500 columns and 256 channels that is about 103 GB in float32 and 52 GB in bf16.
-``predict`` replays a cache and only embeds ``batch_size`` query rows, so it stays small.
+``predict`` replays a cache and only embeds ``batch_size`` query rows, so it stays small. The
+cache has two parts: one key/value block per row through the ICL layers, and one per column and
+embedding layer through the row embedding. The second is smaller but does not shrink when rows
+are cut, so it is a floor on the host budget.
 """
 
 from __future__ import annotations
@@ -56,6 +59,9 @@ class ModelDims:
     icl_layers: int = 24
     icl_heads: int = 16
     icl_kv_heads: Optional[int] = 2  # None: the cache keeps every head
+    embed_layers: int = 4
+    embed_heads: int = 4
+    inducing_points: int = 128
 
     @classmethod
     def from_config(cls, config: dict) -> "ModelDims":
@@ -67,6 +73,9 @@ class ModelDims:
             icl_layers=int(config.get("num_icl_layers", defaults.icl_layers)),
             icl_heads=int(config.get("num_icl_heads", defaults.icl_heads)),
             icl_kv_heads=config.get("num_icl_key_value_heads_for_query", defaults.icl_kv_heads),
+            embed_layers=int(config.get("num_embedding_layers", defaults.embed_layers)),
+            embed_heads=int(config.get("num_embedding_heads", defaults.embed_heads)),
+            inducing_points=int(config.get("num_inducing_points", defaults.inducing_points)),
         )
 
 
@@ -196,7 +205,15 @@ def estimate_fit(
     transient = 2 * cells * 8  # the recipe casts to float64
     head_dim = dims.icl_channels // max(dims.icl_heads, 1)
     kv_heads = dims.icl_heads if dims.icl_kv_heads is None else int(dims.icl_kv_heads)
-    cache_per_member = n_rows * dims.icl_layers * kv_heads * head_dim * 2 * kv_elem_bytes
+    embed_head_dim = dims.cell_channels // max(dims.embed_heads, 1)
+    # The ICL cache holds one token per row; the row embedding holds one inducing-point block per
+    # column and layer, so that part does not shrink when rows are cut.
+    row_cache = n_rows * dims.icl_layers * kv_heads * head_dim * 2 * kv_elem_bytes
+    column_cache = (
+        n_cols * dims.embed_layers * dims.inducing_points
+        * dims.embed_heads * embed_head_dim * 2 * kv_elem_bytes
+    )
+    cache_per_member = row_cache + column_cache
     # With several members the cache moves to pinned host memory; with one it stays on the device.
     if n_members > 1 and not cache_on_device:
         host, device_cache = n_members * cache_per_member, 0
