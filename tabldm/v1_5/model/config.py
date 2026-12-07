@@ -184,7 +184,7 @@ RECIPES: dict[str, dict] = {
     "official": {
         "recipe_mode": "official",
         "n_estimators": 16,
-        "feature_cap": 500,
+        "feature_cap": 2000,
         "max_context_rows": None,
         "low_cardinality": "infer",
         "feat_shuffle_method": "latin",

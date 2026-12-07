@@ -256,6 +256,39 @@ def test_retry_mode_never_reduces_the_data():
         est.fit(X, y)
 
 
+def test_on_oom_mode_keeps_the_data_when_the_estimate_is_over_budget(monkeypatch):
+    X, y = _data(n=20_000, d=12)
+    model = _FakeModel()
+    est = _estimator(model, memory_mode="on_oom", n_estimators=8)
+    # The estimate is far over any plausible budget, and the host is "full": neither may cut
+    # the data, because nothing has actually run out of memory yet.
+    monkeypatch.setattr(mem, "gpu_free_bytes", lambda device: 1 << 20)
+    monkeypatch.setattr(mem, "host_available_bytes", lambda: 1 << 20)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        est.fit(X, y)
+    report = est.memory_report_
+    assert report["rows_used"] == 20_000 and report["columns_used"] == 12
+    assert report["retry_steps"] == [] and not report["preflight_reduced"]
+    assert report["estimate_gpu_bytes"] is not None  # still recorded, just not acted on
+    assert len(model.fits) == 1 and model.fits[0][0] == (20_000, 12)
+    assert model.fits[0][2].get("offload_cache") is None  # no planned cache move either
+
+
+def test_on_oom_mode_degrades_only_after_a_real_oom():
+    X, y = _data()
+    model = _FakeModel(max_rows=6000)
+    est = _estimator(model, memory_mode="on_oom", min_context_rows=1000)
+    with pytest.warns(RuntimeWarning, match="reduced the context"):
+        est.fit(X, y)
+    report = est.memory_report_
+    assert model.fits[0][0] == (20_000, 12)  # the first attempt is the data as given
+    assert report["rows_used"] <= 6000
+    assert report["retry_steps"][:2] == ["chunk_memory_fraction=0.025", "chunk_memory_fraction=0.0125"]
+    assert any(step.startswith("context_rows") for step in report["retry_steps"])
+    assert not report["preflight_reduced"]
+
+
 def test_off_mode_lets_the_oom_through():
     X, y = _data()
     est = _estimator(_FakeModel(max_rows=6000), memory_mode="off")
@@ -320,6 +353,34 @@ def test_kv_cache_dtype_is_passed_to_the_model():
     model = _FakeModel()
     _estimator(model, kv_cache_dtype="fp8_per_head").fit(X, y)
     assert model.fits[0][2] == {"kv_cache_dtype": "fp8_per_head"}
+
+
+def test_kv_cache_on_device_is_a_user_option():
+    X, y = _data(n=50, d=3)
+    model = _FakeModel()
+    est = _estimator(model, kv_cache_on_device=True)
+    est.fit(X, y)
+    assert model.fits[0][2].get("offload_cache") is False  # on the device from the first fit
+    assert est.memory_report_["kv_cache_on_device"] is True
+
+    plain = _FakeModel()
+    est = _estimator(plain)
+    assert est.kv_cache_on_device is False  # off unless asked for
+    est.fit(X, y)
+    assert plain.fits[0][2].get("offload_cache") is None
+
+
+def test_forced_kv_cache_on_device_goes_back_to_the_host_on_oom():
+    X, y = _data()
+    model = _FakeModel(max_rows=6000)
+    est = _estimator(model, kv_cache_on_device=True, min_context_rows=1000)
+    with pytest.warns(RuntimeWarning):
+        est.fit(X, y)
+    report = est.memory_report_
+    assert model.fits[0][2].get("offload_cache") is False
+    assert report["retry_steps"][0] == "kv_cache=host"  # lossless: the device is the scarce one
+    assert model.fits[1][2].get("offload_cache") is None
+    assert report["kv_cache_on_device"] is False
 
 
 def _fake_cgroup(tmp_path, monkeypatch, *, limit, used, inactive_file):
@@ -388,7 +449,7 @@ def test_estimate_moves_the_cache_between_host_and_device():
 def test_short_host_memory_keeps_the_cache_on_the_device_instead_of_cutting_rows(monkeypatch):
     X, y = _data(n=20_000, d=12)
     model = _FakeModel()
-    est = _estimator(model, n_estimators=8)
+    est = _estimator(model, n_estimators=8, memory_mode="auto")
     monkeypatch.setattr(mem, "host_available_bytes", lambda: 1 << 20)  # nearly none
     monkeypatch.setattr(mem, "gpu_free_bytes", lambda device: 1 << 40)  # plenty
     monkeypatch.setattr(mem, "release_memory", lambda: None)
@@ -418,6 +479,10 @@ def test_context_rows_step_shrinks_by_0_8_down_to_the_floor():
 
 def test_the_default_context_floor_is_10240_rows():
     assert _estimator(_FakeModel()).min_context_rows == 10_240
+
+
+def test_the_default_memory_mode_is_on_oom():
+    assert _estimator(_FakeModel()).memory_mode == "on_oom"
 
 
 def test_regressor_ignores_enhance():

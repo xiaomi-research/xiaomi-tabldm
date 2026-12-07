@@ -261,8 +261,9 @@ v1.5 使用 Kumo-large 主干，并在最后若干个 ICL 块上把前馈网络�
 - 推理为单进程，这两个类没有 `use_amp`、`n_jobs`、`kv_cache`、`offload_mode`；KV 缓存在 `fit` 时总会记录。精度由 `amp_dtype="auto"` 决定：支持 bf16 的 CUDA 设备用 bfloat16，否则 float32（传 `None` 强制 float32）。
 - 内存：`fit` 时每个成员要整块分配 cell 嵌入缓冲 `[行, 列, 256]`（20 万行×500 列在 bf16 下约 52 GB）；多成员时 KV 缓存放在 pinned 主机内存。`memory_mode` 负责防护：
   `"off"` 不做任何处理；`"retry"` 在 `predict` 时对半缩小批大小，`fit` 时缩小 `estimator_batch_size` 和分块大小（`chunk_memory_fraction`）后重试，都不改变结果；
-  `"auto"`（默认）还会按空闲显存规划上下文：先分层采样降行，再降列，下限 `min_context_rows`。任何缩减都会发出 warning，并写入 `memory_report_`。
-  `kv_cache_dtype="fp8_per_head"` 可让缓存减半。仍放不下时抛出 `tabldm.v1_5.memory.TabLDMOutOfMemoryError`，并给出可调参数。估算只依据张量形状，尚未在 GPU 上核实。
+  `"on_oom"`（默认）完全不做估算规划，先按原样跑，只有真的发生 CUDA OOM 后才按与 `"auto"` 相同的顺序降级（先无损步骤，再降行、降列）；
+  `"auto"` 还会在首次 `fit` 前按空闲显存规划上下文：估算超预算就直接分层采样降行，再降列，下限 `min_context_rows`。任何缩减都会发出 warning，并写入 `memory_report_`。
+  `kv_cache_dtype="fp8_per_head"` 可让缓存减半；`kv_cache_on_device=True` 让 KV 缓存从第一次 `fit` 起就留在显存（省掉 pinned 主机内存和主机拷贝，代价是占显存，真 OOM 时仍会先退回主机）。仍放不下时抛出 `tabldm.v1_5.memory.TabLDMOutOfMemoryError`，并给出可调参数。估算只依据张量形状，尚未在 GPU 上核实。
 
 ### v1.5 依赖
 

@@ -41,10 +41,14 @@ Differences from the v1 estimators, all forced by the model line:
 * ``memory_mode`` guards against running out of device memory, see :mod:`tabldm.v1_5.memory`:
   ``"off"`` changes nothing; ``"retry"`` halves the ``predict`` batch and, in ``fit``, retries
   with smaller ``estimator_batch_size`` and chunk size, neither of which changes the result;
-  ``"auto"`` (default) also plans the context against the free device memory and, if that is
-  not enough, subsamples rows (stratified) and drops columns. Whatever was reduced is recorded
-  in ``memory_report_`` and raised as a warning. The default only acts on inputs that would
-  otherwise run out of memory.
+  ``"on_oom"`` (default) tries the data exactly as given and, only after a real CUDA OOM,
+  walks the same ladder as ``"auto"`` (the lossless steps first, then rows and columns);
+  ``"auto"`` also plans the context against the free device memory before the first fit: if
+  the estimate is over budget it subsamples rows (stratified) and drops columns without
+  waiting for an OOM. Whatever was reduced is recorded in ``memory_report_`` and raised as a
+  warning. ``kv_cache_on_device=True`` keeps the key/value cache on the device from the first
+  ``fit`` instead of offloading it to pinned host memory: it trades device memory for skipping
+  the host copy, and a real OOM still sends the cache back to the host first.
 
 * ``enhance`` (classifier only; the regressor ignores it, so the option is harmless there)
   switches on inference-time enhancement, with a
@@ -85,7 +89,7 @@ from tabldm.v1_5.preprocess import (
 )
 
 _PREPROCESS_MODES = ("auto", "off")
-_MEMORY_MODES = ("off", "retry", "auto")
+_MEMORY_MODES = ("off", "retry", "on_oom", "auto")
 _MIN_PREDICT_BATCH = 64
 _DEFAULT_CHUNK_FRACTION = 0.05
 _RECIPE_KEYS = ("n_estimators", "feature_cap", "max_context_rows", "low_cardinality", "feat_shuffle_method")
@@ -112,11 +116,12 @@ class _TabLDMv15Base(BaseEstimator):
         estimator_batch_size: int = 1,
         device=None,
         amp_dtype: Optional[str] = "auto",
-        memory_mode: str = "auto",
+        memory_mode: str = "on_oom",
         max_oom_retries: int = 10,
         min_context_rows: int = 10240,
         chunk_memory_fraction: Optional[float] = None,
         kv_cache_dtype: Optional[str] = None,
+        kv_cache_on_device: bool = False,
         preprocess: str = "off",
         enhance: bool = True,
         enhance_binary: str = "none",
@@ -145,6 +150,7 @@ class _TabLDMv15Base(BaseEstimator):
         self.min_context_rows = min_context_rows
         self.chunk_memory_fraction = chunk_memory_fraction
         self.kv_cache_dtype = kv_cache_dtype
+        self.kv_cache_on_device = kv_cache_on_device
         self.preprocess = preprocess
         self.enhance = enhance
         self.enhance_binary = enhance_binary
@@ -264,9 +270,14 @@ class _TabLDMv15Base(BaseEstimator):
         return TableTensor(columns=columns, **blocks)
 
     # ---- memory planning ----
-    def _preflight(self, state: dict, dims, elem: int, n_members: int, cap_cols: int, device) -> dict:
+    def _preflight(self, state: dict, dims, elem: int, n_members: int, cap_cols: int, device,
+                   *, plan: bool = True) -> dict:
         """Compare the estimated peak of ``fit`` with the free memory; in ``auto`` mode shrink
-        ``state`` (rows first, then columns) until it fits. Returns the estimate."""
+        ``state`` (rows first, then columns) until it fits. Returns the estimate.
+
+        ``plan=False`` only estimates, for ``memory_report_``: it measures no budget and changes
+        nothing, so the first fit sees exactly the data it was given.
+        """
         kv_elem = 1 if self.kv_cache_dtype == "fp8_per_head" else elem
 
         def budgets() -> tuple:
@@ -289,8 +300,10 @@ class _TabLDMv15Base(BaseEstimator):
                 host_budget is not None and est["host_bytes"] > host_budget
             )
 
-        gpu_budget, host_budget = budgets()
         est = estimate(state["rows"], state["cols"])
+        if not plan:
+            return est
+        gpu_budget, host_budget = budgets()
         if over(est):
             # Blocks cached by earlier fits in this process count as used but can be reused:
             # give them back and measure again before cutting any data.
@@ -341,8 +354,8 @@ class _TabLDMv15Base(BaseEstimator):
     def _degrade_step(self, state: dict) -> Optional[str]:
         """Apply the next smaller ``fit`` setting to ``state``; ``None`` when none is left.
 
-        Lossless steps first (they do not change the prediction), then, in ``auto`` mode, the
-        lossy ones.
+        Lossless steps first (they do not change the prediction), then, in ``auto`` and
+        ``on_oom`` mode, the lossy ones. ``retry`` stops before the lossy ones.
         """
         if state["cache_on_device"]:  # the device itself ran out: the cache goes back to the host
             state["cache_on_device"] = False
@@ -354,7 +367,7 @@ class _TabLDMv15Base(BaseEstimator):
         if fraction > _DEFAULT_CHUNK_FRACTION / 4 + 1e-9:
             state["chunk_fraction"] = fraction / 2
             return f"chunk_memory_fraction={state['chunk_fraction']:g}"
-        if self.memory_mode != "auto":
+        if self.memory_mode not in ("auto", "on_oom"):
             return None
         min_rows = min(int(self.min_context_rows), state["rows"])
         if state["rows"] > min_rows:
@@ -470,12 +483,20 @@ class _TabLDMv15Base(BaseEstimator):
         cap_cols = int(resolved["feature_cap"])
         state = {
             "rows": X.shape[0], "cols": X.shape[1], "est_bs": self.estimator_batch_size,
-            "chunk_fraction": self.chunk_memory_fraction, "steps": [], "cache_on_device": False,
+            "chunk_fraction": self.chunk_memory_fraction, "steps": [],
+            "cache_on_device": bool(self.kv_cache_on_device),
         }
         estimate = None
-        if self.memory_mode != "off":
+        if self.memory_mode == "auto":
             dims = mem.ModelDims.from_config(self.model_.memory_config)
             estimate = self._preflight(state, dims, mem.element_bytes(amp), n_members, cap_cols, device)
+        elif self.memory_mode == "on_oom":
+            # No planning: the estimate is only recorded, so the fit sees the data as given and
+            # any reduction happens after a real OOM (see ``_degrade_step``).
+            dims = mem.ModelDims.from_config(self.model_.memory_config)
+            estimate = self._preflight(
+                state, dims, mem.element_bytes(amp), n_members, cap_cols, device, plan=False
+            )
         rows_planned, cols_planned = state["rows"], state["cols"]
         column_order = np.random.RandomState(self.random_state + 1).permutation(X.shape[1])
 

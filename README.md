@@ -299,9 +299,14 @@ estimator or the other way round. Its estimators differ from v1 in these ways:
   goes to pinned host memory. `memory_mode` guards this:
   `"off"` changes nothing; `"retry"` halves the `predict` batch and retries `fit` with a smaller
   `estimator_batch_size` and chunk size (`chunk_memory_fraction`), none of which changes results;
-  `"auto"` (default) also fits the context to the free memory, subsampling rows (stratified) and
-  then dropping columns, down to `min_context_rows`. Anything reduced raises a warning and is
-  recorded in `memory_report_`. `kv_cache_dtype="fp8_per_head"` halves the cache. A run that
+  `"on_oom"` (default) skips the planning entirely: it fits the data as given and only, after a
+  real CUDA OOM, walks the same ladder as `"auto"` (lossless steps first, then rows and columns);
+  `"auto"` also fits the context to the free memory before the first fit, subsampling
+  rows (stratified) and then dropping columns, down to `min_context_rows`. Anything reduced raises
+  a warning and is recorded in `memory_report_`. `kv_cache_dtype="fp8_per_head"` halves the cache;
+  `kv_cache_on_device=True` keeps the key/value cache on the device from the first `fit` instead
+  of offloading it to pinned host memory (it trades device memory for skipping the host copy; a
+  real OOM still sends it back to the host first). A run that
   still does not fit raises `tabldm.v1_5.memory.TabLDMOutOfMemoryError` with the knobs to turn.
   The estimates come from tensor shapes and have not been checked on a GPU.
 - Optional classifier enhancement, off by default: `TabLDMv15Classifier(model_path=..., enhance=True)`.
