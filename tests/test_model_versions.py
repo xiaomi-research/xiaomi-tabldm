@@ -14,8 +14,8 @@
 # limitations under the License.
 """Tests for the model-version registry and the v1.5 estimators.
 
-Everything above the "needs sdm" marker runs on any supported Python without sdm or a GPU.
-The end-to-end tests at the bottom need Python >= 3.11, ``sdm`` and a local v1.5
+Everything above the "needs the model" marker runs on any supported Python without a GPU.
+The end-to-end tests at the bottom need Python >= 3.11 and a local v1.5
 checkpoint (``TABLDM_V15_REG_CKPT`` / ``TABLDM_V15_CLS_CKPT``) and skip otherwise.
 """
 from __future__ import annotations
@@ -40,7 +40,7 @@ if not str(tabldm.__file__).startswith(str(_PKG_DIR)):
         allow_module_level=True,
     )
 
-from tabldm.v1_5.model import config  # noqa: E402
+from tabldm.v1_5._model import config  # noqa: E402
 from tabldm.version import DEFAULT_VERSION, VERSIONS, detect_version, get_estimator_class, resolve_version  # noqa: E402
 
 
@@ -70,10 +70,9 @@ def test_v1_registry_matches_estimator_defaults():
     assert reg == v1.regressor_checkpoint
 
 
-def test_v15_is_local_only_and_needs_sdm():
+def test_v15_is_local_only():
     v15 = VERSIONS["v1.5"]
     assert v15.classifier_checkpoint is None and v15.regressor_checkpoint is None
-    assert v15.requires_sdm
 
 
 def test_get_estimator_class():
@@ -237,14 +236,14 @@ _REG = os.environ.get("TABLDM_V15_REG_CKPT")
 _CLS = os.environ.get("TABLDM_V15_CLS_CKPT")
 
 
-def _need_sdm():
-    """The sdm modules are vendored, so nothing to check beyond the import itself."""
-    import tabldm.v1_5._vendor.sdm  # noqa: F401
+def _need_model():
+    """The model modules are bundled, so nothing to check beyond the import itself."""
+    import tabldm.v1_5._model  # noqa: F401
 
 
 @pytest.mark.skipif(not _REG or not os.path.isfile(_REG or ""), reason="TABLDM_V15_REG_CKPT not set")
 def test_v15_regression_end_to_end():
-    _need_sdm()
+    _need_model()
     rng = np.random.default_rng(7)
     X = rng.standard_normal((80, 6)).astype(np.float32)
     y = X @ rng.standard_normal(6) + 0.1 * rng.standard_normal(80)
@@ -257,7 +256,7 @@ def test_v15_regression_end_to_end():
 
 @pytest.mark.skipif(not _CLS or not os.path.isfile(_CLS or ""), reason="TABLDM_V15_CLS_CKPT not set")
 def test_v15_classification_end_to_end():
-    _need_sdm()
+    _need_model()
     rng = np.random.default_rng(42)
     X = rng.standard_normal((90, 6)).astype(np.float32)
     y = (X[:, 0] + 0.1 * rng.standard_normal(90) > 0).astype(int)

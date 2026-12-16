@@ -14,7 +14,7 @@
 # limitations under the License.
 """Tests for the v1.5 input preprocessing (strings, NaN, inf, bool, datetime, labels).
 
-No ``sdm``, GPU or checkpoint needed: the model is replaced by a fake that records its input.
+No model code, GPU or checkpoint needed: the model is replaced by a fake that records its input.
 """
 from __future__ import annotations
 
@@ -32,8 +32,8 @@ if str(_PKG_DIR) not in sys.path:
     sys.path.insert(0, str(_PKG_DIR))
 
 import tabldm  # noqa: E402
-from tabldm.v1_5.enhance import ViewBuilder  # noqa: E402
-from tabldm.v1_5.preprocess import (  # noqa: E402
+from tabldm.v1_5._sklearn.enhance import ViewBuilder  # noqa: E402
+from tabldm.v1_5._sklearn.encoding import (  # noqa: E402
     TabularPreprocessor,
     clean_regression_target,
     encode_classification_target,
@@ -45,6 +45,11 @@ class _FakeModel:
 
     def __init__(self):
         self.x = self.y = None
+
+    def default_recipe(self):
+        from tabldm.v1_5._model.recipe import default_recipe
+
+        return default_recipe()
 
     def fit(self, x, y, num_estimators, estimator_batch_size, generator, **kwargs):
         self.x, self.y = x, y
@@ -108,6 +113,20 @@ def test_numeric_mode_keeps_codes_as_numbers_with_nan_for_missing():
     X = prep.fit_transform(_frame())
     assert prep.cat_out_ == [] and prep.categorical_out_ == [1]
     assert np.isnan(X[3, 1])
+
+
+def test_transform_is_not_idempotent_once_categories_are_codes():
+    """Contract: ``transform`` runs on raw input exactly once per inference path.
+
+    Called on its own output it looks the encoded codes up in the raw-value mapping, finds no
+    key and returns missing values. ``conf_reuse`` used to do exactly that.
+    """
+    frame = pd.DataFrame({"num": [1.0, 2.0], "cat": ["a", "b"]})
+    prep = TabularPreprocessor(cat_columns=["cat"], categorical_as="stype")
+    once = prep.fit_transform(frame)
+    twice = prep.transform(once)
+    assert once[:, 1].tolist() == [0.0, 1.0]
+    assert twice[:, 1].tolist() == [-1.0, -1.0]
 
 
 def test_predict_time_alignment_unseen_categories_and_columns():
@@ -183,7 +202,7 @@ def test_classifier_with_strings_everywhere():
     frame = _frame()
     y = np.array(["cat", "dog", "bird"] * 20, dtype=object)
     y[7] = None  # a row without a label is dropped
-    est, model = _make(tabldm.TabLDMv15Classifier)
+    est, model = _make(tabldm.TabLDMv15Classifier, enhance=False)
     with pytest.warns(RuntimeWarning, match="missing label"):
         est.fit(frame, y)
     assert est.classes_.tolist() == ["bird", "cat", "dog"]
@@ -253,3 +272,112 @@ def test_view_builder_expands_ordinal_columns_without_typing_them_categorical():
     table, cat = builder.transform("v9", X)
     assert table.shape == (100, 1 + 4) and len(cat) == 4  # the column became 4 dummies
     assert ViewBuilder(("v9",), [1], [1], 0).fit(X).expand_ == [1]  # default: the categorical ones
+
+
+def test_cat_random_mode_flags_enable_cat_random_on_their_own():
+    """``cat_random_all_categorical`` / ``cat_random_by_idx`` are self-enabling, like their CLIs."""
+    from tabldm.v1_5._model.preprocess_core import _iter_modules
+    from tabldm.v1_5._model.recipe import default_recipe
+    from tabldm.v1_5._sklearn.cat_random import RandomCategoryCodes
+
+    class _FakeModel:
+        def default_recipe(self):
+            return default_recipe()
+
+    for params, mode in (
+        ({"cat_random": True}, "auto"),
+        ({"cat_random_all_categorical": True}, "all_categorical"),
+        ({"cat_random_by_idx": True}, "by_idx"),
+    ):
+        est = tabldm.TabLDMv15Classifier(model_path="fake.ckpt", **params)
+        est.model_ = _FakeModel()
+        est.cat_indices_ = []
+        recipe = est._cat_random_recipe(None)
+        assert recipe is not None, params
+        processors = [m for m in _iter_modules(recipe.features) if isinstance(m, RandomCategoryCodes)]
+        assert len(processors) == 1 and processors[0].mode == mode, params
+
+
+def test_cat_random_is_off_when_no_switch_is_set():
+    from tabldm.v1_5._model.recipe import default_recipe
+
+    class _FakeModel:
+        def default_recipe(self):
+            return default_recipe()
+
+    est = tabldm.TabLDMv15Classifier(model_path="fake.ckpt")
+    est.model_ = _FakeModel()
+    est.cat_indices_ = []
+    assert est._cat_random_recipe(None) is None
+
+
+def test_cat_random_modes_stay_mutually_exclusive():
+    est = tabldm.TabLDMv15Classifier(
+        model_path="fake.ckpt", cat_random_by_idx=True, cat_random_all_categorical=True
+    )
+    est.model_ = object()
+    est.cat_indices_ = []
+    with pytest.raises(ValueError, match="cannot both be enabled"):
+        est._cat_random_recipe(None)
+
+
+def test_binary_arm_enables_auto_cat_random_by_default():
+    from tabldm.v1_5._model.preprocess_core import _iter_modules
+    from tabldm.v1_5._model.recipe import default_recipe
+    from tabldm.v1_5._sklearn import enhance as enhance_module
+    from tabldm.v1_5._sklearn.cat_random import RandomCategoryCodes
+
+    class _FakeModel:
+        def default_recipe(self):
+            return default_recipe()
+
+    config = enhance_module.EnhanceConfig()
+    binary = config.for_classifier(2)
+    assert binary.method == "conf_reuse" and binary.cat_random == "auto"
+
+    est = tabldm.TabLDMv15Classifier(model_path="fake.ckpt")
+    est._enhance_ = binary
+    est.model_ = _FakeModel()
+    est.cat_indices_ = []
+    recipe = est._cat_random_recipe(None)
+    assert recipe is not None
+    processors = [m for m in _iter_modules(recipe.features) if isinstance(m, RandomCategoryCodes)]
+    assert len(processors) == 1 and processors[0].mode == "auto"
+
+
+def test_multiclass_and_regression_arms_leave_cat_random_off():
+    from tabldm.v1_5._sklearn import enhance as enhance_module
+
+    config = enhance_module.EnhanceConfig()
+    assert config.for_classifier(3).cat_random == "off"
+    assert enhance_module.EnhanceConfig.from_params(False).for_classifier(2) is None
+
+    est = tabldm.TabLDMv15Classifier(model_path="fake.ckpt")
+    est._enhance_ = config.for_classifier(3)
+    est.cat_indices_ = []
+    assert est._cat_random_mode() == "off"
+    assert est._cat_random_recipe(None) is None
+
+    reg = tabldm.TabLDMv15Regressor(model_path="fake.ckpt")
+    reg._enhance_ = enhance_module.EnhanceConfig.from_params(True).for_regression()
+    reg.cat_indices_ = []
+    assert reg._cat_random_mode() == "off"
+
+
+def test_binary_cat_random_option_can_turn_it_off_and_is_validated():
+    from tabldm.v1_5._sklearn import enhance as enhance_module
+
+    config = enhance_module.EnhanceConfig.from_params(True, {"binary_cat_random": "off"})
+    assert config.for_classifier(2).cat_random == "off"
+    with pytest.raises(ValueError, match="binary_cat_random"):
+        enhance_module.EnhanceConfig.from_params(True, {"binary_cat_random": "nope"})
+
+
+def test_explicit_cat_random_flags_override_the_arm_default():
+    from tabldm.v1_5._sklearn import enhance as enhance_module
+
+    est = tabldm.TabLDMv15Classifier(model_path="fake.ckpt", cat_random_by_idx=True)
+    est._enhance_ = enhance_module.EnhanceConfig().for_classifier(3)  # multiclass arm: off by default
+    est.model_ = object()  # mode resolution happens before the model is touched
+    est.cat_indices_ = []
+    assert est._cat_random_mode() == "by_idx"

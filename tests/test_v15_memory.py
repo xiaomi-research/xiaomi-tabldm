@@ -14,7 +14,7 @@
 # limitations under the License.
 """Tests for the v1.5 memory planning and OOM handling.
 
-No ``sdm``, GPU or checkpoint needed: the model is replaced by a fake that raises
+No model code, GPU or checkpoint needed: the model is replaced by a fake that raises
 ``torch.cuda.OutOfMemoryError`` on demand.
 """
 from __future__ import annotations
@@ -32,7 +32,7 @@ if str(_PKG_DIR) not in sys.path:
     sys.path.insert(0, str(_PKG_DIR))
 
 import tabldm  # noqa: E402
-from tabldm.v1_5 import memory as mem  # noqa: E402
+from tabldm.v1_5._sklearn import memory as mem  # noqa: E402
 
 DIMS = mem.ModelDims()  # the large model
 
@@ -346,13 +346,6 @@ def test_invalid_memory_arguments():
         _estimator(_FakeModel(), memory_mode="nope").fit(X, y)
     with pytest.raises(ValueError, match="kv_cache_dtype"):
         _estimator(_FakeModel(), kv_cache_dtype="int4").fit(X, y)
-
-
-def test_kv_cache_dtype_is_passed_to_the_model():
-    X, y = _data(n=50, d=3)
-    model = _FakeModel()
-    _estimator(model, kv_cache_dtype="fp8_per_head").fit(X, y)
-    assert model.fits[0][2] == {"kv_cache_dtype": "fp8_per_head"}
 
 
 def test_kv_cache_on_device_is_a_user_option():

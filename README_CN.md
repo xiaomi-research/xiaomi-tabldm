@@ -229,49 +229,16 @@ clf = TabLDMClassifier(
 
 ## 模型版本
 
-| 版本 | 估计器 | 检查点 | 额外要求 |
-| --- | --- | --- | --- |
-| **v1**（默认） | `TabLDMClassifier`、`TabLDMRegressor` | Hugging Face，或本地 `model_path` | 无 |
-| **v1.5** | `TabLDMv15Classifier`、`TabLDMv15Regressor` | 仅本地 `model_path`（尚未上传 Hub） | NVIDIA [`sdm`](#v15-依赖)，Python >= 3.11 |
+本仓库现在提供两条模型线：
 
-v1 保持不变，仍是默认版本。可以按类选择版本，也可以按名称选择：
+| 版本 | 估计器 |
+| --- | --- |
+| **v1**（默认） | `TabLDMClassifier`、`TabLDMRegressor` |
+| **v1.5** | `TabLDMv15Classifier`、`TabLDMv15Regressor` |
 
-```python
-from tabldm import get_estimator_class
-
-Regressor = get_estimator_class("regression", model_version="v1.5")   # 省略则为 "v1"
-reg = Regressor(model_path="/path/to/v1_5_reg.ckpt")
-
-# 或者由检查点决定（读取其中记录的 config）：
-Regressor = get_estimator_class("regression", model_path="/path/to/v1_5_reg.ckpt")
-reg.fit(X_train, y_train)
-pred = reg.predict(X_test)
-```
-
-v1.5 使用 Kumo-large 主干，并在最后若干个 ICL 块上把前馈网络替换为稀疏混合专家（MoE）。它与 v1
-是不同的架构，因此 v1 检查点不能加载到 v1.5 估计器，反之亦然。它的估计器与 v1 有以下不同：
-
-- `model_path` 必填；v1.5 权重不会自动下载。
-- `recipe_mode` 选择推理 recipe：`"official"`（默认；16 个集成成员、特征上限 500、完整上下文、类别列按类别类型处理）
-  或 `"matched"`（检查点训练时使用的 GraphSCM recipe：32 个成员、100 个特征、10,000 行上下文、所有列按数值处理）。
-  recipe 固定的参数（`n_estimators`、`feature_cap`、`max_context_rows`、`low_cardinality`、
-  `feat_shuffle_method`）都可以显式传入覆盖。`max_context_rows=0` 或 `None` 表示使用完整训练集；
-  默认值 `-1` 表示沿用 recipe 的取值。
-- 数值数组中的类别列用 `cat_indices=[...]` 标注（0 起始的整数编码）。
-- 推理为单进程，这两个类没有 `use_amp`、`n_jobs`、`kv_cache`、`offload_mode`；KV 缓存在 `fit` 时总会记录。精度由 `amp_dtype="auto"` 决定：支持 bf16 的 CUDA 设备用 bfloat16，否则 float32（传 `None` 强制 float32）。
-- 内存：`fit` 时每个成员要整块分配 cell 嵌入缓冲 `[行, 列, 256]`（20 万行×500 列在 bf16 下约 52 GB）；多成员时 KV 缓存放在 pinned 主机内存。`memory_mode` 负责防护：
-  `"off"` 不做任何处理；`"retry"` 在 `predict` 时对半缩小批大小，`fit` 时缩小 `estimator_batch_size` 和分块大小（`chunk_memory_fraction`）后重试，都不改变结果；
-  `"on_oom"`（默认）完全不做估算规划，先按原样跑，只有真的发生 CUDA OOM 后才按与 `"auto"` 相同的顺序降级（先无损步骤，再降行、降列）；
-  `"auto"` 还会在首次 `fit` 前按空闲显存规划上下文：估算超预算就直接分层采样降行，再降列，下限 `min_context_rows`。任何缩减都会发出 warning，并写入 `memory_report_`。
-  `kv_cache_dtype="fp8_per_head"` 可让缓存减半；`kv_cache_on_device=True` 让 KV 缓存从第一次 `fit` 起就留在显存（省掉 pinned 主机内存和主机拷贝，代价是占显存，真 OOM 时仍会先退回主机）。仍放不下时抛出 `tabldm.v1_5.memory.TabLDMOutOfMemoryError`，并给出可调参数。估算只依据张量形状，尚未在 GPU 上核实。
-
-### v1.5 依赖
-
-v1.5 基于 NVIDIA `sdm`（structured-data-models，Apache-2.0）中的 Kumo 模块。裁剪后的副本已内置在
-`tabldm/v1_5/_vendor/sdm/`（上游提交 `924e99273`，见其中的 `NOTICE`），无需另外安装 `sdm`，Python 3.10 即可。
-`torch`、`pyarrow`、`pandas`、`typing_extensions` 是常规依赖；`triton`、`flash-attn`、`cudf` 仍为可选。
-
-新增模型版本时，在 `tabldm/version.py` 中注册，并像 `tabldm/v1_5/` 一样放进各自的子包。旧的 `tabldm._model` / `tabldm._sklearn` 导入路径仍指向 `tabldm.v1`，因此用 `save()` 保存的估计器可以继续加载。
+v1 保持原有行为，仍是默认版本。v1.5 是本次新增的模型线，通过 `model_path` 加载本地的预训练权重。
+伴随 v1.5，包结构也做了一次整理，每个模型版本都放进 `tabldm/` 下各自的子包（见[包结构](#包结构)）。
+公共 API 与原有的导入路径保持不变，因此用 `save()` 保存的估计器仍可继续加载。
 
 ## 测试
 
@@ -283,10 +250,8 @@ pytest tests/test_infer_package.py -v
 默认情况下，测试会在 `../checkpoints` 中查找检查点。可以通过环境变量 `TABLDM_CKPT_DIR` 覆盖该位置。如果未找到检查点，测试会自动跳过。
 
 ```bash
-pytest tests/test_model_versions.py -v   # 版本注册表与 v1.5 配置；无需 GPU
+pytest tests/test_model_versions.py -v   # 版本注册表；无需 GPU
 ```
-
-v1.5 的端到端测试只有在 `sdm` 可用（Python >= 3.11）且通过 `TABLDM_V15_REG_CKPT` 和/或 `TABLDM_V15_CLS_CKPT` 指定了检查点时才会运行，否则自动跳过。
 
 ## 许可证
 
@@ -337,13 +302,20 @@ tabldm/
 │   └── _sklearn/                 # scikit-learn 接口
 │       ├── base.py, classifier.py, regressor.py
 │       └── preprocessing.py, sklearn_utils.py
-└── v1_5/                # 模型 v1.5（需要可选依赖 sdm）
-    ├── estimators.py             # TabLDMv15Classifier / TabLDMv15Regressor
-    ├── _vendor/sdm/              # 内置的 NVIDIA sdm 子集（含 NOTICE、licenses/）
-    └── model/
+└── v1_5/                # 模型 v1.5（_model/ 为扁平包）
+    ├── _sklearn/                 # scikit-learn 接口
+    │   ├── estimators.py             # TabLDMv15Classifier / TabLDMv15Regressor
+    │   ├── encoding.py               # 列类型推断与输入编码
+    │   ├── enhance.py                # 推理期增强视图
+    │   └── memory.py                 # 显存/内存不足的防护与规划
+    └── _model/                   # PyTorch 模型代码，单层扁平包（含 NOTICE）
         ├── wrapper.py, recipe.py     # 检查点加载与推理 recipe
-        ├── moe.py, encoder.py        # Kumo MoE 前馈与可选编码器扩展
-        └── config.py                 # 不依赖 sdm 的辅助代码与 RECIPES
+        ├── moe.py, encoder.py        # 稀疏 MoE 前馈与可选编码器扩展
+        ├── config.py                 # 检查点辅助代码与 RECIPES
+        ├── tabular_model.py, icl_model.py, cell_embedding.py   # 网络与 ICL 推理封装
+        ├── layers.py, attention.py, kernels.py, kernels_triton.py   # 基础组件
+        ├── tensor_*.py, preprocess_*.py, relational.py          # 数据容器与处理器
+        └── cache.py, ensemble.py, stype.py, task.py, _utils.py  # 辅助模块
 ```
 
 ## 引用

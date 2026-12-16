@@ -27,7 +27,7 @@ from typing import Optional
 
 DEFAULT_VERSION = "v1"
 
-#: Config keys that only a v1.5 (Kumo backbone) checkpoint carries. v1 configs use
+#: Config keys that only a v1.5 (large MoE backbone) checkpoint carries. v1 configs use
 #: ``embed_dim`` / ``col_num_blocks`` / ``row_num_cls`` instead.
 _V1_5_CONFIG_KEYS = ("icl_channels", "num_icl_layers")
 
@@ -43,7 +43,6 @@ class ModelVersion:
     description : one line for docs and error messages.
     classifier_checkpoint, regressor_checkpoint : file name inside the Hugging Face
         repository, or None while the weights are only distributed as local files.
-    requires_sdm : whether the version needs NVIDIA's ``sdm`` package (Python >= 3.11).
     """
 
     name: str
@@ -51,7 +50,6 @@ class ModelVersion:
     description: str
     classifier_checkpoint: Optional[str]
     regressor_checkpoint: Optional[str]
-    requires_sdm: bool = False
 
 
 VERSIONS: dict[str, ModelVersion] = {
@@ -65,10 +63,9 @@ VERSIONS: dict[str, ModelVersion] = {
     "v1.5": ModelVersion(
         name="v1.5",
         package="tabldm.v1_5",
-        description="Kumo large backbone with a sparse MoE feed-forward on the last ICL blocks.",
+        description="Large tabular backbone with a sparse MoE feed-forward on the last ICL blocks.",
         classifier_checkpoint=None,
         regressor_checkpoint=None,
-        requires_sdm=True,
     ),
 }
 
@@ -106,7 +103,7 @@ def get_estimator_class(task: str, model_version: Optional[str] = None, model_pa
 
     The version is ``model_version`` if given, else detected from the checkpoint at
     ``model_path`` if given, else the default ``"v1"``. Subpackages are imported here, not at
-    package import, so ``import tabldm`` never needs ``sdm``.
+    package import, so ``import tabldm`` never needs the v1.5 model code.
     """
     if task not in ("classification", "regression"):
         raise ValueError(f"task must be 'classification' or 'regression', got {task!r}.")

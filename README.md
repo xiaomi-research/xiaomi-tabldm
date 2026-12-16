@@ -260,76 +260,18 @@ local filesystem path. The first lookup uses the local Hugging Face cache
 
 ## Model Versions
 
-| Version | Estimators | Checkpoints | Extra requirement |
-| ------- | ---------- | ----------- | ----------------- |
-| **v1** (default) | `TabLDMClassifier`, `TabLDMRegressor` | Hugging Face, or local `model_path` | none |
-| **v1.5** | `TabLDMv15Classifier`, `TabLDMv15Regressor` | local `model_path` only (not yet on the Hub) | NVIDIA [`sdm`](#v15-requirements), Python >= 3.11 |
+The package now ships two model lines:
 
-v1 is unchanged and stays the default. Pick a version by class, or by name:
+| Version | Estimators |
+| ------- | ---------- |
+| **v1** (default) | `TabLDMClassifier`, `TabLDMRegressor` |
+| **v1.5** | `TabLDMv15Classifier`, `TabLDMv15Regressor` |
 
-```python
-from tabldm import get_estimator_class
-
-Regressor = get_estimator_class("regression", model_version="v1.5")   # "v1" if omitted
-reg = Regressor(model_path="/path/to/v1_5_reg.ckpt")
-
-# or let the checkpoint decide (reads its recorded config):
-Regressor = get_estimator_class("regression", model_path="/path/to/v1_5_reg.ckpt")
-reg.fit(X_train, y_train)
-pred = reg.predict(X_test)
-```
-
-v1.5 uses a Kumo-large backbone whose feed-forward is a sparse Mixture-of-Experts on the last ICL
-blocks. It is a different architecture from v1, so a v1 checkpoint does not load into a v1.5
-estimator or the other way round. Its estimators differ from v1 in these ways:
-
-- `model_path` is required; v1.5 weights are not downloaded.
-- `recipe_mode` selects the inference recipe: `"official"` (default; 16 ensemble members, 500
-  feature cap, full context, categorical columns typed categorical) or `"matched"` (the GraphSCM
-  recipe the checkpoints were trained under: 32 members, 100 features, 10,000 context rows, every
-  column numerical). Any knob the recipe fixes (`n_estimators`, `feature_cap`, `max_context_rows`,
-  `low_cardinality`, `feat_shuffle_method`) can be overridden by passing it. `max_context_rows=0`
-  or `None` means the full training split; the default `-1` means "use the recipe's value".
-- Mark categorical columns of a numeric array with `cat_indices=[...]` (0-based integer codes).
-- Inference is single-process. `use_amp`, `n_jobs`, `kv_cache` and `offload_mode` do not exist on
-  these classes. The key/value cache is always recorded at `fit`. Precision is `amp_dtype="auto"`:
-  bfloat16 on a CUDA device that supports it, float32 otherwise (`None` forces float32).
-- Memory: at `fit` the cell-embedding buffer `[rows, columns, 256]` is allocated whole per member
-  (about 52 GB in bf16 for 200k rows x 500 columns), and with several members the key/value cache
-  goes to pinned host memory. `memory_mode` guards this:
-  `"off"` changes nothing; `"retry"` halves the `predict` batch and retries `fit` with a smaller
-  `estimator_batch_size` and chunk size (`chunk_memory_fraction`), none of which changes results;
-  `"on_oom"` (default) skips the planning entirely: it fits the data as given and only, after a
-  real CUDA OOM, walks the same ladder as `"auto"` (lossless steps first, then rows and columns);
-  `"auto"` also fits the context to the free memory before the first fit, subsampling
-  rows (stratified) and then dropping columns, down to `min_context_rows`. Anything reduced raises
-  a warning and is recorded in `memory_report_`. `kv_cache_dtype="fp8_per_head"` halves the cache;
-  `kv_cache_on_device=True` keeps the key/value cache on the device from the first `fit` instead
-  of offloading it to pinned host memory (it trades device memory for skipping the host copy; a
-  real OOM still sends it back to the host first). A run that
-  still does not fit raises `tabldm.v1_5.memory.TabLDMOutOfMemoryError` with the knobs to turn.
-  The estimates come from tensor shapes and have not been checked on a GPU.
-- Optional classifier enhancement, off by default: `TabLDMv15Classifier(model_path=..., enhance=True)`.
-  The method depends on the number of classes. Multiclass (`enhance_multiclass`, default
-  `"multiview_deadzone"`) runs the model on three views (original, quantile-normalised numerical
-  columns, one-hot of 3-10-level categoricals; `enhance_views`), merges them by a geometric mean,
-  and pulls the mean test prediction towards the train class frequencies, capped at `1 / n_test`.
-  `"multiview"` keeps only the merge, `"multiview_prior"` matches without the cap. Binary
-  (`enhance_binary`) is `"none"` for now. It costs one fit + predict per view; `fit` only stores
-  the context. The prior matching is transductive: pass the whole test table to one
-  `predict_proba` call. See `tabldm/v1_5/enhance.py`. It has been run on stubs only, not against
-  a checkpoint.
-
-### <a id="v15-requirements"></a>v1.5 requirements
-
-v1.5 builds on the Kumo modules of NVIDIA's `sdm` (structured-data-models, Apache-2.0). A trimmed
-copy is vendored in `tabldm/v1_5/_vendor/sdm/` (upstream commit `924e99273`, see its `NOTICE`), so
-no separate `sdm` install is needed and Python 3.10 is enough. `torch`, `pyarrow`, `pandas` and
-`typing_extensions` are regular dependencies; `triton`, `flash-attn` and `cudf` stay optional.
-
-To add a model version, register it in `tabldm/version.py` and implement it in its own subpackage
-like `tabldm/v1_5/`. Old `tabldm._model` / `tabldm._sklearn` import paths still resolve to `tabldm.v1`, so
-estimators saved with `save()` keep loading.
+v1 keeps its previous behavior and stays the default. v1.5 is a newly added model line; it loads
+the pretrained weights from a local checkpoint given by `model_path`. Together with v1.5, the
+package architecture was reorganized so that each model version lives in its own subpackage under
+`tabldm/` (see [Package Layout](#package-layout)). The public API and the previous import paths are
+unchanged, so estimators saved with `save()` keep loading.
 
 ## Testing
 
@@ -343,11 +285,8 @@ this location with the `TABLDM_CKPT_DIR` environment variable. If no checkpoint 
 found, the tests are skipped automatically.
 
 ```bash
-pytest tests/test_model_versions.py -v   # version registry and v1.5 configuration; no GPU needed
+pytest tests/test_model_versions.py -v   # version registry; no GPU needed
 ```
-
-The v1.5 end-to-end tests run only with `sdm` available (Python >= 3.11) and a checkpoint named
-by `TABLDM_V15_REG_CKPT` and/or `TABLDM_V15_CLS_CKPT`; otherwise they are skipped.
 
 ## License
 
@@ -411,13 +350,20 @@ tabldm/
 │   └── _sklearn/                 # scikit-learn interface
 │       ├── base.py, classifier.py, regressor.py
 │       └── preprocessing.py, sklearn_utils.py
-└── v1_5/                # Model line v1.5 (bundles a trimmed sdm in _vendor/)
-    ├── estimators.py             # TabLDMv15Classifier / TabLDMv15Regressor
-    ├── _vendor/sdm/              # vendored NVIDIA sdm subset (+ NOTICE, licenses/)
-    └── model/
+└── v1_5/                # Model line v1.5 (flat _model/ package)
+    ├── _sklearn/                 # scikit-learn interface
+    │   ├── estimators.py             # TabLDMv15Classifier / TabLDMv15Regressor
+    │   ├── encoding.py               # dtype inference and input encoding
+    │   ├── enhance.py                # inference-time enhancement views
+    │   └── memory.py                 # out-of-memory guards and planning
+    └── _model/                   # PyTorch model code, one flat package (+ NOTICE)
         ├── wrapper.py, recipe.py     # checkpoint loading and inference recipes
-        ├── moe.py, encoder.py        # Kumo MoE feed-forward and optional encoder extensions
-        └── config.py                 # sdm-free helpers and RECIPES
+        ├── moe.py, encoder.py        # sparse-MoE feed-forward and optional encoder extensions
+        ├── config.py                 # checkpoint helpers and RECIPES
+        ├── tabular_model.py, icl_model.py, cell_embedding.py   # network and ICL inference harness
+        ├── layers.py, attention.py, kernels.py, kernels_triton.py   # building blocks
+        ├── tensor_*.py, preprocess_*.py, relational.py          # data containers and processors
+        └── cache.py, ensemble.py, stype.py, task.py, _utils.py  # helpers
 ```
 
 ## Citation

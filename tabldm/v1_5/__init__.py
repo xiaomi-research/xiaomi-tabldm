@@ -12,12 +12,13 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Model line v1.5: Kumo backbone with a sparse-MoE feed-forward.
 
-The ``sdm`` modules it builds on are vendored in :mod:`tabldm.v1_5._vendor.sdm`.
-The model layer lives in :mod:`tabldm.v1_5.model`, the estimators in :mod:`.estimators`.
+"""Model line v1.5: large tabular backbone with a sparse-MoE feed-forward.
+
+``_model`` holds the PyTorch modules (one flat package) and ``_sklearn`` the scikit-learn
+estimators.
 """
 
-from .estimators import TabLDMv15Classifier, TabLDMv15Regressor
+from ._sklearn import TabLDMv15Classifier, TabLDMv15Regressor
 
 __all__ = ["TabLDMv15Classifier", "TabLDMv15Regressor"]

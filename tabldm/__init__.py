@@ -23,8 +23,8 @@ Public estimators are imported eagerly so that ``from tabldm import
 TabLDMClassifier`` works out of the box.
 
 Model versions, one subpackage each: ``tabldm.v1`` (``TabLDMClassifier`` / ``TabLDMRegressor``,
-the default) and ``tabldm.v1_5`` (``TabLDMv15Classifier`` / ``TabLDMv15Regressor``, which needs
-the optional ``sdm`` package at ``fit`` time only). ``get_estimator_class(task, model_version,
+the default) and ``tabldm.v1_5`` (``TabLDMv15Classifier`` / ``TabLDMv15Regressor``, which bundles
+its own model code). ``get_estimator_class(task, model_version,
 model_path)`` picks one by name or from a checkpoint; see ``tabldm.version``.
 """
 
