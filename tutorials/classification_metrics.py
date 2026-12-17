@@ -37,7 +37,7 @@ classifier = TabLDMClassifier(
     n_estimators=2,
     device="cpu",
     model_path=os.environ.get("TABLDM_CLF_CKPT"),
-    checkpoint_version="checkpoints/clf_default.ckpt",
+    checkpoint_version="checkpoints/v1/clf_default.ckpt",
 )
 classifier.fit(X_train, y_train)
 

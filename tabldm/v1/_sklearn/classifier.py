@@ -64,10 +64,10 @@ from .preprocessing import (
 )
 from .sklearn_utils import _moe_load_mismatch, validate_data, _num_samples
 
-from tabldm import InferenceConfig
-from tabldm._model.attnres_light_rmsnorm_moe import TabLDMSparseMoE
-from tabldm._model.embedding_dual_stream import ColEmbeddingDualStream
-from tabldm._model.kv_cache import TabLDMCache
+from tabldm.v1._model import InferenceConfig
+from tabldm.v1._model.attnres_light_rmsnorm_moe import TabLDMSparseMoE
+from tabldm.v1._model.embedding_dual_stream import ColEmbeddingDualStream
+from tabldm.v1._model.kv_cache import TabLDMCache
 
 
 # ---------------------------------------------------------------------------
@@ -274,7 +274,7 @@ class TabLDMClassifier(ClassifierMixin, TabLDMBaseEstimator):
         kv_cache: bool | str = False,
         model_path: Optional[str | Path] = None,
         allow_auto_download: bool = True,
-        checkpoint_version: str = "checkpoints/clf_default.ckpt",
+        checkpoint_version: str = "checkpoints/v1/clf_default.ckpt",
         device: Optional[str | torch.device] = None,
         use_amp: bool | str = True,
         use_fa3: bool | str = "auto",

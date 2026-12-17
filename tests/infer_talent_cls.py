@@ -61,7 +61,17 @@ TABLDM_DIR = Path(os.environ.get("TABLDM_DIR", Path(__file__).resolve().parent.p
 if str(TABLDM_DIR) not in sys.path:
     sys.path.insert(0, str(TABLDM_DIR))
 import tabldm
-from tabldm import TabLDMClassifier
+
+# Sibling helper: the one place that turns CLI knobs into a v1 or v2 estimator.
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+from _eval_common import (  # noqa: E402
+    VERSION_CHOICES,
+    build_estimator,
+    check_version_flags,
+    resolve_model_version,
+)
 
 DEFAULT_CKPT = os.environ.get("TABLDM_CKPT", "checkpoints/clf_moe1.ckpt")
 DEFAULT_DATA = os.environ.get("TABLDM_DATA_ROOT", "data/tabarena_cls")
@@ -256,10 +266,7 @@ def show_results(metric_names, loss_list, results_list, csv_prefix):
     return mean, std, mean_loss
 
 
-def run_dataset(
-    ds_dir, ckpt, n_estimators, batch_size, device, verbose, seed_num,
-    save_path, model_type, offload_mode, disk_offload_dir, cat_random_encode=False,
-):
+def run_dataset(ds_dir, batch_size, seed_num, save_path, model_type, make_estimator):
     info = json.load(open(ds_dir / "info.json"))
     Ntr, Ctr, ytr = _load(ds_dir, "train")
     Nte, Cte, yte = _load(ds_dir, "test")
@@ -273,7 +280,6 @@ def run_dataset(
     categorical_indices = list(
         range(numeric_width, numeric_width + categorical_width)
     )
-    cpu = device == "cpu"
 
     save_path1 = f"{ds_dir.name}-{model_type}"
     save_path2 = f"Epoch0BZ{batch_size}-Norm-none-Nan-mean-new-Cat-indices"
@@ -283,19 +289,7 @@ def run_dataset(
     loss_list, results_list = [], []
     for seed in range(seed_num):
         set_seeds(seed)
-        clf = TabLDMClassifier(
-            n_estimators=n_estimators,
-            norm_methods=["none", "power"],
-            model_path=ckpt, allow_auto_download=False,
-            device=device,
-            use_amp=False if cpu else True,
-            use_fa3=False if cpu else "auto",
-            offload_mode="cpu" if cpu else offload_mode,
-            disk_offload_dir=None if cpu else disk_offload_dir,
-            n_jobs=None, verbose=verbose, random_state=seed,
-            cat_random_encode=cat_random_encode,
-            categorical_indices=categorical_indices,
-        )
+        clf = make_estimator(seed, categorical_indices)
         t0 = time.time(); clf.fit(Xtr, ytr_enc); t_fit = time.time() - t0
         t0 = time.time(); proba = clf.predict_proba(Xte); t_pred = time.time() - t0
         pred = np.argmax(proba, axis=1)
@@ -405,10 +399,30 @@ def _write_failed_datasets(save_path, failures):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--offload-mode", default="auto", choices=["auto", "gpu", "cpu", "disk"])
     ap.add_argument(
-        "--disk-offload-dir", default=None, help="directory for disk offload (required by --offload-mode disk)"
+        "--model-version", choices=list(VERSION_CHOICES), default="auto",
+        help="model line to load; auto reads it from the checkpoint",
     )
+    ap.add_argument("--offload-mode", default="auto", choices=["auto", "gpu", "cpu", "disk"],
+                    help="v1 only: KV-cache offloading")
+    ap.add_argument(
+        "--disk-offload-dir", default=None,
+        help="v1 only: directory for disk offload (required by --offload-mode disk)",
+    )
+    ap.add_argument("--recipe-mode", choices=["official", "matched"], default="official",
+                    help="v2 only: inference recipe preset")
+    ap.add_argument("--memory-mode", choices=["on_oom", "auto", "retry", "off"], default="on_oom",
+                    help="v2 only: device-memory guard")
+    ap.add_argument("--feature-cap", type=int, default=None,
+                    help="v2 only: max columns entering the context (default: from the recipe)")
+    ap.add_argument("--max-context-rows", type=int, default=-1,
+                    help="v2 only: -1 = from the recipe, 0 = the full context, N = cap at N")
+    ap.add_argument("--amp-dtype", choices=["auto", "float32", "float16"], default="auto",
+                    help="v2 only: autocast dtype (auto = bfloat16 on capable CUDA)")
+    ap.add_argument("--kv-cache-dtype", choices=["off", "fp8_per_head"], default="off",
+                    help="v2 only: key/value cache dtype")
+    ap.add_argument("--no-enhance", action="store_true",
+                    help="disable inference-time enhancement (v1: enhance_candidates; v2: enhance)")
     ap.add_argument("--dataset", default="Pima_Indians_Diabetes_Database", help="dataset dir name (ignored if --all)")
     ap.add_argument("--all", action="store_true", help="run all datasets under --data-root")
     ap.add_argument("--ckpt", default=DEFAULT_CKPT)
@@ -425,7 +439,7 @@ def main():
     ap.add_argument(
         "--cat_random", "--cat_randomEncode", dest="cat_random_encode",
         action="store_true",
-        help="randomly permute categorical feature and class integer codes per ensemble member",
+        help="v1 only: randomly permute categorical feature and class integer codes per ensemble member",
     )
     ap.add_argument("--verbose", action="store_true")
     ap.add_argument("--limit", type=int, default=None, help="cap #datasets (with --all)")
@@ -441,6 +455,46 @@ def main():
     if device == "auto":
         device = "cuda" if torch.cuda.is_available() else "cpu"
 
+    version = resolve_model_version(args.ckpt, args.model_version)
+    check_version_flags(
+        version,
+        recipe_mode=args.recipe_mode,
+        memory_mode=args.memory_mode,
+        feature_cap=args.feature_cap,
+        max_context_rows=args.max_context_rows,
+        amp_dtype=args.amp_dtype,
+        kv_cache_dtype=args.kv_cache_dtype,
+    )
+    if version == "v2" and "," in str(device):
+        ap.error("v2 inference is single-process; run one dataset per GPU instead of comma-separated device ids")
+    if version == "v2" and args.cat_random_encode:
+        ap.error(
+            "--cat_random is a v1 option; v2 permutes columns per member through the recipe's "
+            "--feat-shuffle behaviour instead"
+        )
+
+    def make_estimator(seed, categorical_indices):
+        return build_estimator(
+            "classification",
+            ckpt=args.ckpt,
+            version=version,
+            seed=seed,
+            n_estimators=args.n_estimators,
+            device=device,
+            verbose=args.verbose,
+            cat_indices=categorical_indices,
+            cat_random_encode=args.cat_random_encode,
+            enhance=not args.no_enhance,
+            offload_mode=args.offload_mode,
+            disk_offload_dir=args.disk_offload_dir,
+            recipe_mode=args.recipe_mode,
+            memory_mode=args.memory_mode,
+            feature_cap=args.feature_cap,
+            max_context_rows=args.max_context_rows,
+            amp_dtype=args.amp_dtype,
+            kv_cache_dtype=args.kv_cache_dtype,
+        )
+
     ckpt_stem = Path(args.ckpt).stem
     save_path = args.save_path or str(Path(__file__).resolve().parent / "results" / ckpt_stem)
     mkdir(save_path)
@@ -453,10 +507,14 @@ def main():
     else:
         names = [args.dataset]
 
-    print(f"tabldm {tabldm.__version__} | ckpt={ckpt_stem} | model_type={args.model_type} "
+    print(f"tabldm {tabldm.__version__} | ckpt={ckpt_stem} | version={version} | model_type={args.model_type} "
           f"| n_estimators={args.n_estimators} | batch_size={args.batch_size} "
           f"| seed_num={args.seed_num} | device={device} "
-          f"| cat_random={args.cat_random_encode}")
+          f"| cat_random={args.cat_random_encode} | enhance={not args.no_enhance}")
+    if version == "v2":
+        print(f"v2 recipe={args.recipe_mode} | memory_mode={args.memory_mode} "
+              f"| feature_cap={args.feature_cap} | max_context_rows={args.max_context_rows} "
+              f"| amp_dtype={args.amp_dtype} | kv_cache_dtype={args.kv_cache_dtype}")
     print(f"data_root={data_root} | datasets={len(names)} | save_path={save_path} | resume={args.resume}\n")
 
     run_summaries = []
@@ -473,10 +531,9 @@ def main():
                 print("  SKIP: complete matching results found")
         if summary is None:
             try:
-                summary = run_dataset(ds_dir, args.ckpt, args.n_estimators, args.batch_size,
-                                      device, args.verbose, args.seed_num, save_path, args.model_type,
-                                      args.offload_mode, args.disk_offload_dir,
-                                      args.cat_random_encode)
+                summary = run_dataset(
+                    ds_dir, args.batch_size, args.seed_num, save_path, args.model_type, make_estimator
+                )
             except Exception as e:
                 failures.append({"dataset": name, "error": repr(e)})
                 print(f"  ERROR: {e!r}")

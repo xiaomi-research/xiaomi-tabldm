@@ -31,7 +31,9 @@ dependencies = [
     "psutil",                # memory estimation at inference
     "tqdm>=4.64.0",
     "huggingface-hub",       # checkpoint download / cache
-    "pandas"
+    "pandas",
+    "pyarrow",               # v2 tensors
+    "typing_extensions",     # v2 (Python 3.10 fallbacks)
 ]
 
 [project.optional-dependencies]

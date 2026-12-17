@@ -62,7 +62,17 @@ TABLDM_DIR = Path(os.environ.get("TABLDM_DIR", Path(__file__).resolve().parent.p
 if str(TABLDM_DIR) not in sys.path:
     sys.path.insert(0, str(TABLDM_DIR))
 import tabldm
-from tabldm import TabLDMRegressor
+
+# Sibling helper: the one place that turns CLI knobs into a v1 or v2 estimator.
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+from _eval_common import (  # noqa: E402
+    VERSION_CHOICES,
+    build_estimator,
+    check_version_flags,
+    resolve_model_version,
+)
 
 DEFAULT_CKPT = os.environ.get("TABLDM_REG_CKPT", "checkpoints/reg_moe1.ckpt")
 DEFAULT_DATA = os.environ.get("TABLDM_REG_DATA_ROOT", "data/tabarena_reg")
@@ -160,7 +170,7 @@ def show_results(metric_names, loss_list, results_list, csv_prefix):
     return mean, std, mean_loss
 
 
-def run_dataset(ds_dir, ckpt, n_estimators, batch_size, device, verbose, seed_num, save_path, model_type):
+def run_dataset(ds_dir, batch_size, seed_num, save_path, model_type, make_estimator):
     info = json.load(open(ds_dir / "info.json"))
     Ntr, Ctr, ytr = _load(ds_dir, "train")
     Nte, Cte, yte = _load(ds_dir, "test")
@@ -168,7 +178,6 @@ def run_dataset(ds_dir, ckpt, n_estimators, batch_size, device, verbose, seed_nu
     yte_enc = np.asarray(yte, dtype=np.float64).ravel()
     y_std = float(np.std(ytr_enc))  # ddof=0, matches TALENT data_label_process
     Xtr, Xte = to_frame(Ntr, Ctr), to_frame(Nte, Cte)
-    cpu = device == "cpu"
 
     save_path1 = f"{ds_dir.name}-{model_type}"
     save_path2 = f"Epoch0BZ{batch_size}-Norm-none-Nan-mean-new-Cat-indices"
@@ -178,17 +187,7 @@ def run_dataset(ds_dir, ckpt, n_estimators, batch_size, device, verbose, seed_nu
     loss_list, results_list = [], []
     for seed in range(seed_num):
         set_seeds(seed)
-        reg = TabLDMRegressor(
-            enhance_candidates=True,
-            n_estimators=n_estimators,
-            norm_methods=["none", "power"],
-            model_path=ckpt, allow_auto_download=False,
-            device=device,
-            use_amp=False if cpu else True,
-            use_fa3=False if cpu else "auto",
-            offload_mode="cpu" if cpu else "auto",
-            n_jobs=1, verbose=verbose, random_state=seed,
-        )
+        reg = make_estimator(seed)
         t0 = time.time(); reg.fit(Xtr, ytr_enc); t_fit = time.time() - t0
         t0 = time.time(); pred = reg.predict(Xte); t_pred = time.time() - t0
         pred = np.asarray(pred, dtype=np.float64).ravel()
@@ -254,7 +253,8 @@ def _worker_summary_path(save_path: str, worker_id: int) -> str:
     return os.path.join(save_path, f".worker_{worker_id}_summary.json")
 
 
-def _run_datasets_subset(names, data_root, args, save_path, worker_id):
+def _run_datasets_subset(names, data_root, save_path, seed_num, batch_size, model_type,
+                         make_estimator, worker_id):
     """Run one worker's dataset slice and persist its summaries for the parent."""
     all_summaries = []
     for i, name in enumerate(names, 1):
@@ -264,8 +264,9 @@ def _run_datasets_subset(names, data_root, args, save_path, worker_id):
         else:
             print(f"[worker {worker_id}] [{i}/{len(names)}] {name}")
         try:
-            summary = run_dataset(ds_dir, args.ckpt, args.n_estimators, args.batch_size,
-                                  args.device, args.verbose, args.seed_num, save_path, args.model_type)
+            summary = run_dataset(
+                ds_dir, batch_size, seed_num, save_path, model_type, make_estimator
+            )
             all_summaries.append(summary)
         except Exception as e:
             print(f"  ERROR: {e!r}")
@@ -293,7 +294,17 @@ def _build_worker_cmd(args, save_path, worker_id, worker_count):
         "--save-path", str(save_path),
         "--worker-id", str(worker_id),
         "--worker-count", str(worker_count),
+        "--model-version", str(args.model_version),
+        "--recipe-mode", str(args.recipe_mode),
+        "--memory-mode", str(args.memory_mode),
+        "--max-context-rows", str(args.max_context_rows),
+        "--amp-dtype", str(args.amp_dtype),
+        "--kv-cache-dtype", str(args.kv_cache_dtype),
     ]
+    if args.feature_cap is not None:
+        cmd += ["--feature-cap", str(args.feature_cap)]
+    if args.no_enhance:
+        cmd.append("--no-enhance")
     if args.all:
         cmd.append("--all")
     else:
@@ -308,6 +319,24 @@ def _build_worker_cmd(args, save_path, worker_id, worker_count):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument(
+        "--model-version", choices=list(VERSION_CHOICES), default="auto",
+        help="model line to load; auto reads it from the checkpoint",
+    )
+    ap.add_argument("--recipe-mode", choices=["official", "matched"], default="official",
+                    help="v2 only: inference recipe preset")
+    ap.add_argument("--memory-mode", choices=["on_oom", "auto", "retry", "off"], default="on_oom",
+                    help="v2 only: device-memory guard")
+    ap.add_argument("--feature-cap", type=int, default=None,
+                    help="v2 only: max columns entering the context (default: from the recipe)")
+    ap.add_argument("--max-context-rows", type=int, default=-1,
+                    help="v2 only: -1 = from the recipe, 0 = the full context, N = cap at N")
+    ap.add_argument("--amp-dtype", choices=["auto", "float32", "float16"], default="auto",
+                    help="v2 only: autocast dtype (auto = bfloat16 on capable CUDA)")
+    ap.add_argument("--kv-cache-dtype", choices=["off", "fp8_per_head"], default="off",
+                    help="v2 only: key/value cache dtype")
+    ap.add_argument("--no-enhance", action="store_true",
+                    help="disable inference-time enhancement (v1: enhance_candidates; v2: enhance)")
     ap.add_argument("--dataset", default="MiamiHousing", help="dataset dir name (ignored if --all)")
     ap.add_argument("--all", action="store_true", help="run all datasets under --data-root")
     ap.add_argument("--ckpt", default=DEFAULT_CKPT)
@@ -328,6 +357,37 @@ def main():
     ap.add_argument("--worker-count", type=int, default=1, help=argparse.SUPPRESS)
     args = ap.parse_args()
 
+    version = resolve_model_version(args.ckpt, args.model_version)
+    check_version_flags(
+        version,
+        recipe_mode=args.recipe_mode,
+        memory_mode=args.memory_mode,
+        feature_cap=args.feature_cap,
+        max_context_rows=args.max_context_rows,
+        amp_dtype=args.amp_dtype,
+        kv_cache_dtype=args.kv_cache_dtype,
+    )
+
+    def make_estimator(seed):
+        return build_estimator(
+            "regression",
+            ckpt=args.ckpt,
+            version=version,
+            seed=seed,
+            n_estimators=args.n_estimators,
+            device=args.device,
+            verbose=args.verbose,
+            enhance=not args.no_enhance,
+            # The regression script never exposed the v1 offloading knobs; "auto" is the old default.
+            offload_mode="auto",
+            recipe_mode=args.recipe_mode,
+            memory_mode=args.memory_mode,
+            feature_cap=args.feature_cap,
+            max_context_rows=args.max_context_rows,
+            amp_dtype=args.amp_dtype,
+            kv_cache_dtype=args.kv_cache_dtype,
+        )
+
     ckpt_stem = Path(args.ckpt).stem
     save_path = args.save_path or str(Path(__file__).resolve().parent / "results" / ckpt_stem)
     mkdir(save_path)
@@ -340,16 +400,23 @@ def main():
     else:
         names = [args.dataset]
 
-    print(f"tabldm {tabldm.__version__} | ckpt={ckpt_stem} | model_type={args.model_type} "
+    print(f"tabldm {tabldm.__version__} | ckpt={ckpt_stem} | version={version} | model_type={args.model_type} "
           f"| n_estimators={args.n_estimators} | batch_size={args.batch_size} "
-          f"| seed_num={args.seed_num} | device={args.device}")
+          f"| seed_num={args.seed_num} | device={args.device} | enhance={not args.no_enhance}")
+    if version == "v2":
+        print(f"v2 recipe={args.recipe_mode} | memory_mode={args.memory_mode} "
+              f"| feature_cap={args.feature_cap} | max_context_rows={args.max_context_rows} "
+              f"| amp_dtype={args.amp_dtype} | kv_cache_dtype={args.kv_cache_dtype}")
     print(f"data_root={data_root} | datasets={len(names)} | save_path={save_path}\n")
 
     # Worker mode: process only this worker's dataset slice, then exit before
     # the parent spawns any additional subprocesses.
     if args.worker_id >= 0:
         worker_names = names[args.worker_id::args.worker_count]
-        _run_datasets_subset(worker_names, data_root, args, save_path, args.worker_id)
+        _run_datasets_subset(
+            worker_names, data_root, save_path, args.seed_num, args.batch_size,
+            args.model_type, make_estimator, args.worker_id,
+        )
         return
 
     # Dataset-level parallelism: with --all and multiple GPU ids, one subprocess
@@ -395,7 +462,10 @@ def main():
 
     # Sequential single-process path (also used for single-dataset multi-GPU,
     # where TabLDMRegressor itself shards ensemble members across devices).
-    all_summaries = _run_datasets_subset(names, data_root, args, save_path, None)
+    all_summaries = _run_datasets_subset(
+        names, data_root, save_path, args.seed_num, args.batch_size,
+        args.model_type, make_estimator, None,
+    )
     summarize_all(all_summaries, save_path) if all_summaries else None
 
 if __name__ == "__main__":

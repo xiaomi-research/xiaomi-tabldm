@@ -1,0 +1,22 @@
+TabLDM v2 model code
+======================
+
+Copyright (C) 2026 Xiaomi Corporation. Licensed under the Apache License 2.0 (see the top-level LICENSE).
+
+Portions of the code in this directory are derived from the open-source projects listed
+below. Those portions are identified by their SPDX headers; the license and attribution
+below apply to them.
+
+  * NVIDIA structured-data-models
+    Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+    Apache License 2.0.  https://github.com/NVIDIA/structured-data-models
+
+  * TabFM
+    Copyright 2026 Google LLC.
+    Apache License 2.0.  (TabFM pretrained weights are not included.)
+
+  * TabICLv2
+    Copyright (c) 2025 Soda team @ Inria.
+    BSD 3-Clause.  https://github.com/soda-inria/tabicl/blob/main/LICENSE
+
+
