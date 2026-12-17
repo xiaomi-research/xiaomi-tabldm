@@ -15,9 +15,10 @@
 
 """Private. Access the estimators via ``from tabldm import TabLDMv2Classifier``.
 
-``estimators`` holds the scikit-learn wrappers, ``preprocess`` the dtype inference and
-encoding of the input frame, ``enhance`` the inference-time enhancement views and
-``memory`` the out-of-memory guards.
+``estimators`` holds the scikit-learn wrappers, ``encoding`` the dtype inference and
+encoding of the input frame, ``enhance`` the inference-time enhancement views,
+``cat_random`` the per-member random categorical codes and ``memory`` the out-of-memory
+guards.
 """
 
 from .estimators import TabLDMv2Classifier, TabLDMv2Regressor

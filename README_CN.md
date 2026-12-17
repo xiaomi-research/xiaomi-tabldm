@@ -116,7 +116,7 @@ conda install pytorch -c pytorch
 
 ### 依赖
 
-`torch>=2.2`、`scikit-learn>=1.3.0`、`numpy`、`scipy`、`einops>=0.7`、`psutil`、`tqdm>=4.64.0` 和 `huggingface-hub`。`numba` 为可选依赖。
+`torch>=2.2`、`scikit-learn>=1.3.0`、`numpy`、`scipy`、`einops>=0.7`、`psutil`、`tqdm>=4.64.0`、`huggingface-hub`、`pandas`、`pyarrow` 和 `typing_extensions`。`numba` 为可选依赖。
 
 ## 基本用法
 
@@ -231,11 +231,11 @@ clf = TabLDMClassifier(
 
 | 版本 | 估计器 | 检查点 |
 | --- | --- | --- |
-| **v1**（默认） | `TabLDMClassifier`、`TabLDMRegressor` | `checkpoints/v1/clf_default.ckpt`、`checkpoints/v1/reg_default.ckpt` |
-| **v2** | `TabLDMv2Classifier`、`TabLDMv2Regressor` | `checkpoints/v2/clf_v2.ckpt`、`checkpoints/v2/reg_v2.ckpt` |
+| **v1** | `TabLDMClassifier`、`TabLDMRegressor` | `checkpoints/v1/clf_default.ckpt`、`checkpoints/v1/reg_default.ckpt` |
+| **v2**（默认） | `TabLDMv2Classifier`、`TabLDMv2Regressor` | `checkpoints/v2/clf_v2.ckpt`、`checkpoints/v2/reg_v2.ckpt` |
 
-v1 保持不变，仍是默认版本。v2 是新增的模型版本；它从 `model_path` 指定的本地检查点加载预训练权重，
-未指定时从 Hugging Face Hub 下载默认的 v2 检查点。
+v2 是默认模型版本；它从 `model_path` 指定的本地检查点加载预训练权重，
+未指定时从 Hugging Face Hub 下载默认的 v2 检查点。v1 保持原有行为，继续可用。
 
 伴随 v2 的加入，包结构进行了整理，每个模型版本位于 `tabldm/` 下各自的子包中（见[包结构](#包结构)）。
 公共 API 和原有的导入路径保持不变，因此用 `save()` 保存的估计器可以继续加载。
@@ -247,7 +247,7 @@ cd xiaomi-tabldm
 pytest tests/test_infer_package.py -v
 ```
 
-默认情况下，测试会在 `../checkpoints` 中查找检查点。可以通过环境变量 `TABLDM_CKPT_DIR` 覆盖该位置。如果未找到检查点，测试会自动跳过。
+默认情况下，测试会在 `../checkpoints` 中查找检查点（`test_infer_package.py` 查找 `checkpoints/v1/`）。可以通过环境变量 `TABLDM_CKPT_DIR` 覆盖该位置。`test_model_versions.py` 中的 v2 端到端测试使用 `TABLDM_V2_REG_CKPT` 和 `TABLDM_V2_CLS_CKPT`。如果未找到检查点，测试会自动跳过。
 
 ```bash
 pytest tests/test_model_versions.py -v   # 版本注册表；无需 GPU
@@ -290,7 +290,7 @@ tabldm/
 ├── __init__.py          # 公共 API：估计器、InferenceConfig、版本辅助函数
 ├── __about__.py         # 包版本号
 ├── version.py           # 模型版本注册表、按检查点识别版本、get_estimator_class
-├── v1/                  # 模型 v1（默认）
+├── v1/                  # 模型 v1
 │   ├── _model/                   # PyTorch 模型与推理引擎
 │   │   ├── tabldm.py                 # TabLDM 基础模块
 │   │   ├── attnres_light_rmsnorm.py  # AttnRes/RMSNorm 架构
@@ -302,11 +302,12 @@ tabldm/
 │   └── _sklearn/                 # scikit-learn 接口
 │       ├── base.py, classifier.py, regressor.py
 │       └── preprocessing.py, sklearn_utils.py
-└── v2/                # 模型 v2（_model/ 为扁平包）
+└── v2/                # 模型 v2（默认；_model/ 为扁平包）
     ├── _sklearn/                 # scikit-learn 接口
     │   ├── estimators.py             # TabLDMv2Classifier / TabLDMv2Regressor
     │   ├── encoding.py               # 列类型推断与输入编码
     │   ├── enhance.py                # 推理期增强视图
+    │   ├── cat_random.py             # 集成成员各自的随机类别编码
     │   └── memory.py                 # 显存/内存不足的防护与规划
     └── _model/                   # PyTorch 模型代码，单层扁平包（含 NOTICE）
         ├── wrapper.py, recipe.py     # 检查点加载与推理 recipe

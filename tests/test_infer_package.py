@@ -55,8 +55,8 @@ def _latest_ckpt(pattern: str) -> pathlib.Path | None:
     return ckpts[-1] if ckpts else None
 
 
-CLF_CKPT = _latest_ckpt("clf_default.ckpt")
-REG_CKPT = _latest_ckpt("reg_default.ckpt")
+CLF_CKPT = _latest_ckpt("v1/clf_default.ckpt")
+REG_CKPT = _latest_ckpt("v1/reg_default.ckpt")
 
 # --- fixtures -------------------------------------------------------------
 

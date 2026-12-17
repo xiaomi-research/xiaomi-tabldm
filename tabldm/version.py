@@ -17,7 +17,7 @@
 Each released model line is one :class:`ModelVersion`, implemented in its own subpackage
 (``tabldm.v1``, ``tabldm.v2``). :func:`get_estimator_class` is the only router: it picks the
 subpackage from an explicit ``model_version`` or, failing that, from the config stored in the
-checkpoint. ``v1`` is the default, so code written before versions existed keeps working.
+checkpoint. ``v2`` is the default.
 """
 
 from __future__ import annotations
@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from typing import Optional
 
 
-DEFAULT_VERSION = "v1"
+DEFAULT_VERSION = "v2"
 
 #: Config keys that only a v2 (large MoE backbone) checkpoint carries. v1 configs use
 #: ``embed_dim`` / ``col_num_blocks`` / ``row_num_cls`` instead.
@@ -103,8 +103,8 @@ def get_estimator_class(task: str, model_version: Optional[str] = None, model_pa
     """Return the estimator class for ``task`` (``"classification"`` or ``"regression"``).
 
     The version is ``model_version`` if given, else detected from the checkpoint at
-    ``model_path`` if given, else the default ``"v1"``. Subpackages are imported here, not at
-    package import, so ``import tabldm`` never needs the v2 model code.
+    ``model_path`` if given, else the default ``"v2"``. Subpackages are imported here, not at
+    package import.
     """
     if task not in ("classification", "regression"):
         raise ValueError(f"task must be 'classification' or 'regression', got {task!r}.")

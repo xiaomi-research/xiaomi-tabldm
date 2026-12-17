@@ -22,7 +22,9 @@ subsamples the context, builds the context table and records the key/value cache
 
 Differences from the v1 estimators, all forced by the model line:
 
-* ``model_path`` is required. v2 weights are local files and are not downloaded.
+* ``model_path`` is optional. v2 weights are loaded from the local file when it exists;
+  otherwise the default v2 checkpoint is downloaded from the Hugging Face Hub (or from the
+  local cache when already cached).
 * The inference recipe is chosen with ``recipe_mode`` (``"official"`` or ``"matched"``, see
   :data:`tabldm.v2._model.config.RECIPES`). Any knob the recipe pins can be overridden by
   passing it explicitly.

@@ -127,7 +127,8 @@ conda install pytorch -c pytorch
 ### Dependencies
 
 `torch>=2.2`, `scikit-learn>=1.3.0`, `numpy`, `scipy`, `einops>=0.7`,
-`psutil`, `tqdm>=4.64.0`, and `huggingface-hub`. `numba` is optional.
+`psutil`, `tqdm>=4.64.0`, `huggingface-hub`, `pandas`, `pyarrow`, and
+`typing_extensions`. `numba` is optional.
 
 ## Basic Usage
 
@@ -263,12 +264,12 @@ local filesystem path. The first lookup uses the local Hugging Face cache
 
 | Version | Estimators | Checkpoints |
 | ------- | ---------- | ----------- |
-| **v1** (default) | `TabLDMClassifier`, `TabLDMRegressor` | `checkpoints/v1/clf_default.ckpt`, `checkpoints/v1/reg_default.ckpt` |
-| **v2** | `TabLDMv2Classifier`, `TabLDMv2Regressor` | `checkpoints/v2/clf_v2.ckpt`, `checkpoints/v2/reg_v2.ckpt` |
+| **v1** | `TabLDMClassifier`, `TabLDMRegressor` | `checkpoints/v1/clf_default.ckpt`, `checkpoints/v1/reg_default.ckpt` |
+| **v2** (default) | `TabLDMv2Classifier`, `TabLDMv2Regressor` | `checkpoints/v2/clf_v2.ckpt`, `checkpoints/v2/reg_v2.ckpt` |
 
-v1 keeps its previous behavior and stays the default. v2 is a newly added model line; it loads
-the pretrained weights from a local checkpoint given by `model_path`, or from the Hugging Face
-Hub when `model_path` is omitted.
+v2 is the default model line. It loads the pretrained weights from a local checkpoint given
+by `model_path`, or from the Hugging Face Hub when `model_path` is omitted. v1 keeps its
+previous behavior and remains available for existing code.
 
 Together with v2, the package architecture was reorganized so that each model version lives in
 its own subpackage under `tabldm/` (see [Package Layout](#package-layout)). The public API and
@@ -281,9 +282,10 @@ cd xiaomi-tabldm
 pytest tests/test_infer_package.py -v
 ```
 
-By default, the tests look for checkpoints in `../checkpoints`. Override
-this location with the `TABLDM_CKPT_DIR` environment variable. If no checkpoint is
-found, the tests are skipped automatically.
+By default, the tests look for checkpoints in `../checkpoints` (`checkpoints/v1/` for
+`test_infer_package.py`). Override this location with the `TABLDM_CKPT_DIR` environment
+variable. The v2 end-to-end tests in `test_model_versions.py` read `TABLDM_V2_REG_CKPT`
+and `TABLDM_V2_CLS_CKPT`. If no checkpoint is found, the tests are skipped automatically.
 
 ```bash
 pytest tests/test_model_versions.py -v   # version registry; no GPU needed
@@ -339,7 +341,7 @@ tabldm/
 ├── __init__.py          # Public API: estimators, InferenceConfig, version helpers
 ├── __about__.py         # Package version number
 ├── version.py           # Model version registry, checkpoint-based detection, get_estimator_class
-├── v1/                  # Model line v1 (default)
+├── v1/                  # Model line v1
 │   ├── _model/                   # PyTorch model + inference engine
 │   │   ├── tabldm.py                 # Base TabLDM module
 │   │   ├── attnres_light_rmsnorm.py  # AttnRes/RMSNorm architecture
@@ -351,11 +353,12 @@ tabldm/
 │   └── _sklearn/                 # scikit-learn interface
 │       ├── base.py, classifier.py, regressor.py
 │       └── preprocessing.py, sklearn_utils.py
-└── v2/                # Model line v2 (flat _model/ package)
+└── v2/                # Model line v2 (default; flat _model/ package)
     ├── _sklearn/                 # scikit-learn interface
     │   ├── estimators.py             # TabLDMv2Classifier / TabLDMv2Regressor
     │   ├── encoding.py               # dtype inference and input encoding
     │   ├── enhance.py                # inference-time enhancement views
+    │   ├── cat_random.py             # per-member random categorical codes
     │   └── memory.py                 # out-of-memory guards and planning
     └── _model/                   # PyTorch model code, one flat package (+ NOTICE)
         ├── wrapper.py, recipe.py     # checkpoint loading and inference recipes

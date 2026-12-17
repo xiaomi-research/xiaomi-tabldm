@@ -22,10 +22,10 @@ unsupervised, and SHAP extras are intentionally excluded.
 Public estimators are imported eagerly so that ``from tabldm import
 TabLDMClassifier`` works out of the box.
 
-Model versions, one subpackage each: ``tabldm.v1`` (``TabLDMClassifier`` / ``TabLDMRegressor``,
-the default) and ``tabldm.v2`` (``TabLDMv2Classifier`` / ``TabLDMv2Regressor``, which bundles
-its own model code). ``get_estimator_class(task, model_version,
-model_path)`` picks one by name or from a checkpoint; see ``tabldm.version``.
+Model versions, one subpackage each: ``tabldm.v1`` (``TabLDMClassifier`` / ``TabLDMRegressor``)
+and ``tabldm.v2`` (``TabLDMv2Classifier`` / ``TabLDMv2Regressor``, the default).
+``get_estimator_class(task, model_version, model_path)`` picks one by name or from a checkpoint;
+see ``tabldm.version``.
 """
 
 import importlib

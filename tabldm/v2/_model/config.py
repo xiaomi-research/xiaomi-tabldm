@@ -62,7 +62,7 @@ def resolve_moe_layers(num_layers: int, moe_layers) -> set[int]:
     """Parse the ``--moe_layers`` spec.
 
     Same spelling as ``AttnResEncoderLightRMSNormMoE._resolve_moe_layers``
-    (tabldm/_model/attnres_light_rmsnorm_moe.py). Semantics::
+    (tabldm/v1/_model/attnres_light_rmsnorm_moe.py). Semantics::
 
         "" / "none"         -> {}
         "all"               -> all layers

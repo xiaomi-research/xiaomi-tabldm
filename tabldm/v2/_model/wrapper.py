@@ -42,7 +42,7 @@ class TabLDMModel(TabularICLModel):
         model_path: path to a v2 trainer checkpoint ({"config", "state_dict"}). When
             omitted, the checkpoint is loaded from the Hugging Face Hub cache, or downloaded
             to the cache if ``allow_auto_download`` is True.
-        recipe_mode: "official" (default_recipe) or "matched"
+        recipe_mode: "official" (default_recipe, the default) or "matched"
             (GraphSCM-matched, see tabldm.v2._model.recipe).
         recipe_params: kwargs for training_matched_recipe (matched mode only).
     """
@@ -53,7 +53,7 @@ class TabLDMModel(TabularICLModel):
         device=None,
         model_path: Optional[str | Path] = None,
         allow_auto_download: bool = True,
-        recipe_mode: str = "matched",
+        recipe_mode: str = "official",
         recipe_params: dict | None = None,
         official_recipe_params: dict | None = None,
     ) -> None:
