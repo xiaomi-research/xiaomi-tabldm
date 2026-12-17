@@ -23,7 +23,7 @@ Public estimators are imported eagerly so that ``from tabldm import
 TabLDMClassifier`` works out of the box.
 
 Model versions, one subpackage each: ``tabldm.v1`` (``TabLDMClassifier`` / ``TabLDMRegressor``,
-the default) and ``tabldm.v1_5`` (``TabLDMv15Classifier`` / ``TabLDMv15Regressor``, which bundles
+the default) and ``tabldm.v2`` (``TabLDMv2Classifier`` / ``TabLDMv2Regressor``, which bundles
 its own model code). ``get_estimator_class(task, model_version,
 model_path)`` picks one by name or from a checkpoint; see ``tabldm.version``.
 """
@@ -32,7 +32,7 @@ import importlib
 import sys
 
 from .v1 import InferenceConfig, TabLDMClassifier, TabLDMRegressor
-from .v1_5 import TabLDMv15Classifier, TabLDMv15Regressor
+from .v2 import TabLDMv2Classifier, TabLDMv2Regressor
 from .version import DEFAULT_VERSION, VERSIONS, detect_version, get_estimator_class
 from .__about__ import __version__
 
@@ -48,8 +48,8 @@ for _legacy, _current in (("_model", "v1._model"), ("_sklearn", "v1._sklearn")):
 __all__ = [
     "TabLDMClassifier",
     "TabLDMRegressor",
-    "TabLDMv15Classifier",
-    "TabLDMv15Regressor",
+    "TabLDMv2Classifier",
+    "TabLDMv2Regressor",
     "InferenceConfig",
     "get_estimator_class",
     "detect_version",

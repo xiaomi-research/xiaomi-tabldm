@@ -274,7 +274,7 @@ class TabLDMClassifier(ClassifierMixin, TabLDMBaseEstimator):
         kv_cache: bool | str = False,
         model_path: Optional[str | Path] = None,
         allow_auto_download: bool = True,
-        checkpoint_version: str = "checkpoints/clf_default.ckpt",
+        checkpoint_version: str = "checkpoints/v1/clf_default.ckpt",
         device: Optional[str | torch.device] = None,
         use_amp: bool | str = True,
         use_fa3: bool | str = "auto",

@@ -20,7 +20,7 @@ estimator they build. The two model lines do not share a constructor:
 
 * v1 takes the raw TALENT settings: ``norm_methods``, ``use_amp``, ``use_fa3``,
   ``offload_mode``, ``n_jobs`` and, for classification, ``categorical_indices``.
-* v1.5 is in-context: it takes a recipe (``recipe_mode``), memory guards
+* v2 is in-context: it takes a recipe (``recipe_mode``), memory guards
   (``memory_mode``, ``amp_dtype``, ``kv_cache_dtype``) and context knobs
   (``feature_cap``, ``max_context_rows``), and it has no offloading or job pool.
 
@@ -41,17 +41,17 @@ import tabldm  # noqa: E402
 from tabldm.version import resolve_version  # noqa: E402  (not re-exported at package level)
 
 #: Accepted by ``--model-version``; ``auto`` reads the version from the checkpoint.
-VERSION_CHOICES = ("auto", "v1", "v1.5")
+VERSION_CHOICES = ("auto", "v1", "v2")
 
 
 def resolve_model_version(ckpt, requested: str = "auto") -> str:
-    """``"v1"`` or ``"v1.5"``: ``requested`` itself, or the checkpoint's version for ``"auto"``."""
+    """``"v1"`` or ``"v2"``: ``requested`` itself, or the checkpoint's version for ``"auto"``."""
     if requested and requested != "auto":
         return resolve_version(requested).name
     if not Path(ckpt).is_file():
         raise SystemExit(
             f"--model-version auto needs the checkpoint to exist, but {str(ckpt)!r} is missing; "
-            "pass --model-version v1 or v1.5 instead"
+            "pass --model-version v1 or v2 instead"
         )
     return tabldm.detect_version(str(ckpt)).name
 
@@ -66,7 +66,7 @@ def check_version_flags(
     amp_dtype: str = "auto",
     kv_cache_dtype: str = "off",
 ) -> None:
-    """Reject v1.5-only knobs set for a v1 run, instead of silently ignoring them."""
+    """Reject v2-only knobs set for a v1 run, instead of silently ignoring them."""
     if version != "v1":
         return
     offenders = []
@@ -85,8 +85,8 @@ def check_version_flags(
     if offenders:
         label = "these options are" if len(offenders) > 1 else "this option is"
         raise SystemExit(
-            f"{label} v1.5-only: {', '.join(offenders)}; this run loads {version}. "
-            "Drop them or pass --model-version v1.5."
+            f"{label} v2-only: {', '.join(offenders)}; this run loads {version}. "
+            "Drop them or pass --model-version v2."
         )
 
 
@@ -106,7 +106,7 @@ def build_estimator(
     # v1 only
     offload_mode: str = "auto",
     disk_offload_dir=None,
-    # v1.5 only
+    # v2 only
     recipe_mode: str = "official",
     memory_mode: str = "on_oom",
     feature_cap=None,
@@ -136,7 +136,7 @@ def build_estimator(
             disk_offload_dir=disk_offload_dir,
         )
     else:
-        kwargs = _v15_kwargs(
+        kwargs = _v2_kwargs(
             task,
             ckpt=ckpt,
             seed=seed,
@@ -192,7 +192,7 @@ def _v1_kwargs(
     return kwargs
 
 
-def _v15_kwargs(
+def _v2_kwargs(
     task,
     *,
     ckpt,

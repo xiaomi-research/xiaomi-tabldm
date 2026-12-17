@@ -15,7 +15,7 @@
 """Model version registry and checkpoint-based version detection.
 
 Each released model line is one :class:`ModelVersion`, implemented in its own subpackage
-(``tabldm.v1``, ``tabldm.v1_5``). :func:`get_estimator_class` is the only router: it picks the
+(``tabldm.v1``, ``tabldm.v2``). :func:`get_estimator_class` is the only router: it picks the
 subpackage from an explicit ``model_version`` or, failing that, from the config stored in the
 checkpoint. ``v1`` is the default, so code written before versions existed keeps working.
 """
@@ -25,11 +25,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Optional
 
+
 DEFAULT_VERSION = "v1"
 
-#: Config keys that only a v1.5 (large MoE backbone) checkpoint carries. v1 configs use
+#: Config keys that only a v2 (large MoE backbone) checkpoint carries. v1 configs use
 #: ``embed_dim`` / ``col_num_blocks`` / ``row_num_cls`` instead.
-_V1_5_CONFIG_KEYS = ("icl_channels", "num_icl_layers")
+_V2_CONFIG_KEYS = ("icl_channels", "num_icl_layers")
 
 
 @dataclass(frozen=True)
@@ -38,8 +39,8 @@ class ModelVersion:
 
     Attributes
     ----------
-    name : canonical name, e.g. ``"v1.5"``.
-    package : the subpackage that implements it, e.g. ``"tabldm.v1_5"``.
+    name : canonical name, e.g. ``"v2"``.
+    package : the subpackage that implements it, e.g. ``"tabldm.v2"``.
     description : one line for docs and error messages.
     classifier_checkpoint, regressor_checkpoint : file name inside the Hugging Face
         repository, or None while the weights are only distributed as local files.
@@ -57,21 +58,21 @@ VERSIONS: dict[str, ModelVersion] = {
         name="v1",
         package="tabldm.v1",
         description="Xiaomi-TabLDM: dual-stream AttnRes encoder with sparse MoE.",
-        classifier_checkpoint="checkpoints/clf_default.ckpt",
-        regressor_checkpoint="checkpoints/reg_default.ckpt",
+        classifier_checkpoint="checkpoints/v1/clf_default.ckpt",
+        regressor_checkpoint="checkpoints/v1/reg_default.ckpt",
     ),
-    "v1.5": ModelVersion(
-        name="v1.5",
-        package="tabldm.v1_5",
+    "v2": ModelVersion(
+        name="v2",
+        package="tabldm.v2",
         description="Large tabular backbone with a sparse MoE feed-forward on the last ICL blocks.",
-        classifier_checkpoint=None,
-        regressor_checkpoint=None,
+        classifier_checkpoint="checkpoints/v2/clf_v2.ckpt",
+        regressor_checkpoint="checkpoints/v2/reg_v2.ckpt",
     ),
 }
 
 
 def resolve_version(version: Optional[str]) -> ModelVersion:
-    """Look up a version, accepting ``None``, ``"V1.5"``, ``"1.5"``, ``"v1_5"`` and ``"v1-5"``."""
+    """Look up a version, accepting ``None``, ``"V2"``, ``"2"`` and ``"v2"``."""
     if version is None:
         return VERSIONS[DEFAULT_VERSION]
     key = str(version).strip().lower().replace("_", ".").replace("-", ".")
@@ -93,8 +94,8 @@ def detect_version(model_path) -> ModelVersion:
 
     checkpoint = torch.load(model_path, map_location="cpu", weights_only=True)
     config = checkpoint.get("config") if isinstance(checkpoint, dict) else None
-    if isinstance(config, dict) and any(key in config for key in _V1_5_CONFIG_KEYS):
-        return VERSIONS["v1.5"]
+    if isinstance(config, dict) and any(key in config for key in _V2_CONFIG_KEYS):
+        return VERSIONS["v2"]
     return VERSIONS["v1"]
 
 
@@ -103,7 +104,7 @@ def get_estimator_class(task: str, model_version: Optional[str] = None, model_pa
 
     The version is ``model_version`` if given, else detected from the checkpoint at
     ``model_path`` if given, else the default ``"v1"``. Subpackages are imported here, not at
-    package import, so ``import tabldm`` never needs the v1.5 model code.
+    package import, so ``import tabldm`` never needs the v2 model code.
     """
     if task not in ("classification", "regression"):
         raise ValueError(f"task must be 'classification' or 'regression', got {task!r}.")
@@ -115,6 +116,6 @@ def get_estimator_class(task: str, model_version: Optional[str] = None, model_pa
         from .v1 import TabLDMClassifier, TabLDMRegressor
 
         return TabLDMClassifier if task == "classification" else TabLDMRegressor
-    from .v1_5 import TabLDMv15Classifier, TabLDMv15Regressor
+    from .v2 import TabLDMv2Classifier, TabLDMv2Regressor
 
-    return TabLDMv15Classifier if task == "classification" else TabLDMv15Regressor
+    return TabLDMv2Classifier if task == "classification" else TabLDMv2Regressor

@@ -63,7 +63,7 @@ if str(TABLDM_DIR) not in sys.path:
     sys.path.insert(0, str(TABLDM_DIR))
 import tabldm
 
-# Sibling helper: the one place that turns CLI knobs into a v1 or v1.5 estimator.
+# Sibling helper: the one place that turns CLI knobs into a v1 or v2 estimator.
 _SCRIPT_DIR = Path(__file__).resolve().parent
 if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
@@ -324,19 +324,19 @@ def main():
         help="model line to load; auto reads it from the checkpoint",
     )
     ap.add_argument("--recipe-mode", choices=["official", "matched"], default="official",
-                    help="v1.5 only: inference recipe preset")
+                    help="v2 only: inference recipe preset")
     ap.add_argument("--memory-mode", choices=["on_oom", "auto", "retry", "off"], default="on_oom",
-                    help="v1.5 only: device-memory guard")
+                    help="v2 only: device-memory guard")
     ap.add_argument("--feature-cap", type=int, default=None,
-                    help="v1.5 only: max columns entering the context (default: from the recipe)")
+                    help="v2 only: max columns entering the context (default: from the recipe)")
     ap.add_argument("--max-context-rows", type=int, default=-1,
-                    help="v1.5 only: -1 = from the recipe, 0 = the full context, N = cap at N")
+                    help="v2 only: -1 = from the recipe, 0 = the full context, N = cap at N")
     ap.add_argument("--amp-dtype", choices=["auto", "float32", "float16"], default="auto",
-                    help="v1.5 only: autocast dtype (auto = bfloat16 on capable CUDA)")
+                    help="v2 only: autocast dtype (auto = bfloat16 on capable CUDA)")
     ap.add_argument("--kv-cache-dtype", choices=["off", "fp8_per_head"], default="off",
-                    help="v1.5 only: key/value cache dtype")
+                    help="v2 only: key/value cache dtype")
     ap.add_argument("--no-enhance", action="store_true",
-                    help="disable inference-time enhancement (v1: enhance_candidates; v1.5: enhance)")
+                    help="disable inference-time enhancement (v1: enhance_candidates; v2: enhance)")
     ap.add_argument("--dataset", default="MiamiHousing", help="dataset dir name (ignored if --all)")
     ap.add_argument("--all", action="store_true", help="run all datasets under --data-root")
     ap.add_argument("--ckpt", default=DEFAULT_CKPT)
@@ -403,8 +403,8 @@ def main():
     print(f"tabldm {tabldm.__version__} | ckpt={ckpt_stem} | version={version} | model_type={args.model_type} "
           f"| n_estimators={args.n_estimators} | batch_size={args.batch_size} "
           f"| seed_num={args.seed_num} | device={args.device} | enhance={not args.no_enhance}")
-    if version == "v1.5":
-        print(f"v1.5 recipe={args.recipe_mode} | memory_mode={args.memory_mode} "
+    if version == "v2":
+        print(f"v2 recipe={args.recipe_mode} | memory_mode={args.memory_mode} "
               f"| feature_cap={args.feature_cap} | max_context_rows={args.max_context_rows} "
               f"| amp_dtype={args.amp_dtype} | kv_cache_dtype={args.kv_cache_dtype}")
     print(f"data_root={data_root} | datasets={len(names)} | save_path={save_path}\n")

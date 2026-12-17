@@ -12,11 +12,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Tests for the model-version registry and the v1.5 estimators.
+"""Tests for the model-version registry and the v2 estimators.
 
 Everything above the "needs the model" marker runs on any supported Python without a GPU.
-The end-to-end tests at the bottom need Python >= 3.11 and a local v1.5
-checkpoint (``TABLDM_V15_REG_CKPT`` / ``TABLDM_V15_CLS_CKPT``) and skip otherwise.
+The end-to-end tests at the bottom need Python >= 3.11 and a local v2
+checkpoint (``TABLDM_V2_REG_CKPT`` / ``TABLDM_V2_CLS_CKPT``) and skip otherwise.
 """
 from __future__ import annotations
 
@@ -40,7 +40,7 @@ if not str(tabldm.__file__).startswith(str(_PKG_DIR)):
         allow_module_level=True,
     )
 
-from tabldm.v1_5._model import config  # noqa: E402
+from tabldm.v2._model import config  # noqa: E402
 from tabldm.version import DEFAULT_VERSION, VERSIONS, detect_version, get_estimator_class, resolve_version  # noqa: E402
 
 
@@ -51,13 +51,13 @@ def test_default_version_is_v1():
     assert resolve_version(None).name == "v1"
 
 
-@pytest.mark.parametrize("spelling", ["v1.5", "V1.5", "1.5", "v1_5", "v1-5", " v1.5 "])
+@pytest.mark.parametrize("spelling", ["v2", "V2", "2", " v2 "])
 def test_version_aliases(spelling):
-    assert resolve_version(spelling).name == "v1.5"
+    assert resolve_version(spelling).name == "v2"
 
 
 def test_unknown_version_lists_available():
-    with pytest.raises(ValueError, match="v1.5"):
+    with pytest.raises(ValueError, match="v2"):
         resolve_version("v9")
 
 
@@ -70,16 +70,16 @@ def test_v1_registry_matches_estimator_defaults():
     assert reg == v1.regressor_checkpoint
 
 
-def test_v15_is_local_only():
-    v15 = VERSIONS["v1.5"]
-    assert v15.classifier_checkpoint is None and v15.regressor_checkpoint is None
+def test_v2_is_local_only():
+    v2 = VERSIONS["v2"]
+    assert v2.classifier_checkpoint is None and v2.regressor_checkpoint is None
 
 
 def test_get_estimator_class():
     assert get_estimator_class("classification") is tabldm.TabLDMClassifier
     assert get_estimator_class("regression", "v1") is tabldm.TabLDMRegressor
-    assert get_estimator_class("classification", "v1.5") is tabldm.TabLDMv15Classifier
-    assert get_estimator_class("regression", "1.5") is tabldm.TabLDMv15Regressor
+    assert get_estimator_class("classification", "v2") is tabldm.TabLDMv2Classifier
+    assert get_estimator_class("regression", "2") is tabldm.TabLDMv2Regressor
     with pytest.raises(ValueError, match="task"):
         get_estimator_class("ranking")
 
@@ -109,49 +109,49 @@ def _write_ckpt(path, config):
 
 def test_detect_version_from_checkpoint(tmp_path):
     v1 = _write_ckpt(tmp_path / "v1.ckpt", {"embed_dim": 128, "col_num_blocks": 3})
-    v15 = _write_ckpt(tmp_path / "v15.ckpt", {"icl_channels": 512, "num_icl_layers": 12})
+    v2 = _write_ckpt(tmp_path / "v2.ckpt", {"icl_channels": 512, "num_icl_layers": 12})
     bare = _write_ckpt(tmp_path / "bare.ckpt", {})
     assert detect_version(v1).name == "v1"
-    assert detect_version(v15).name == "v1.5"
+    assert detect_version(v2).name == "v2"
     assert detect_version(bare).name == "v1"
-    assert get_estimator_class("regression", model_path=v15) is tabldm.TabLDMv15Regressor
+    assert get_estimator_class("regression", model_path=v2) is tabldm.TabLDMv2Regressor
     assert get_estimator_class("regression", model_path=v1) is tabldm.TabLDMRegressor
     # An explicit version wins over the checkpoint.
-    assert get_estimator_class("regression", "v1", model_path=v15) is tabldm.TabLDMRegressor
+    assert get_estimator_class("regression", "v1", model_path=v2) is tabldm.TabLDMRegressor
 
 
-# --- v1.5 recipe resolution ----------------------------------------------
+# --- v2 recipe resolution ----------------------------------------------
 
 def test_recipe_presets_resolve():
-    official = tabldm.TabLDMv15Regressor()._resolved()
+    official = tabldm.TabLDMv2Regressor()._resolved()
     assert official == config.RECIPES["official"]
-    matched = tabldm.TabLDMv15Regressor(recipe_mode="matched")._resolved()
+    matched = tabldm.TabLDMv2Regressor(recipe_mode="matched")._resolved()
     assert matched == config.RECIPES["matched"]
 
 
 def test_explicit_arguments_override_the_recipe():
-    resolved = tabldm.TabLDMv15Classifier(n_estimators=3, feature_cap=7, feat_shuffle_method="random")._resolved()
+    resolved = tabldm.TabLDMv2Classifier(n_estimators=3, feature_cap=7, feat_shuffle_method="random")._resolved()
     assert (resolved["n_estimators"], resolved["feature_cap"], resolved["feat_shuffle_method"]) == (3, 7, "random")
     assert resolved["low_cardinality"] == "infer"  # untouched knobs keep the recipe value
 
 
 def test_max_context_rows_sentinels():
     """-1 = from the recipe, 0 or None = the full context, N = cap at N."""
-    assert tabldm.TabLDMv15Regressor(recipe_mode="matched")._resolved()["max_context_rows"] == 10_000
-    assert tabldm.TabLDMv15Regressor(recipe_mode="matched", max_context_rows=0)._resolved()["max_context_rows"] is None
-    assert tabldm.TabLDMv15Regressor(recipe_mode="matched", max_context_rows=None)._resolved()["max_context_rows"] is None
-    assert tabldm.TabLDMv15Regressor(max_context_rows=500)._resolved()["max_context_rows"] == 500
+    assert tabldm.TabLDMv2Regressor(recipe_mode="matched")._resolved()["max_context_rows"] == 10_000
+    assert tabldm.TabLDMv2Regressor(recipe_mode="matched", max_context_rows=0)._resolved()["max_context_rows"] is None
+    assert tabldm.TabLDMv2Regressor(recipe_mode="matched", max_context_rows=None)._resolved()["max_context_rows"] is None
+    assert tabldm.TabLDMv2Regressor(max_context_rows=500)._resolved()["max_context_rows"] == 500
 
 
 def test_unknown_recipe_mode():
     with pytest.raises(ValueError, match="recipe_mode"):
-        tabldm.TabLDMv15Regressor(recipe_mode="nope")._resolved()
+        tabldm.TabLDMv2Regressor(recipe_mode="nope")._resolved()
 
 
-def test_v15_estimators_are_sklearn_estimators():
+def test_v2_estimators_are_sklearn_estimators():
     from sklearn.base import clone
 
-    est = tabldm.TabLDMv15Classifier(model_path="x.ckpt", n_estimators=5, cat_indices=[1, 2])
+    est = tabldm.TabLDMv2Classifier(model_path="x.ckpt", n_estimators=5, cat_indices=[1, 2])
     copy = clone(est)
     assert copy.get_params() == est.get_params()
     assert copy is not est
@@ -159,10 +159,10 @@ def test_v15_estimators_are_sklearn_estimators():
 
 def test_fit_requires_model_path():
     with pytest.raises(ValueError, match="model_path"):
-        tabldm.TabLDMv15Regressor().fit(np.zeros((4, 2)), np.zeros(4))
+        tabldm.TabLDMv2Regressor().fit(np.zeros((4, 2)), np.zeros(4))
 
 
-# --- v1.5 checkpoint helpers ---------------------------------------------
+# --- v2 checkpoint helpers ---------------------------------------------
 
 @pytest.mark.parametrize(
     "spec, expected",
@@ -232,35 +232,35 @@ def test_encoder_config_active_and_validated():
 
 # --- end to end (needs checkpoints) ------------------------------------------------
 
-_REG = os.environ.get("TABLDM_V15_REG_CKPT")
-_CLS = os.environ.get("TABLDM_V15_CLS_CKPT")
+_REG = os.environ.get("TABLDM_V2_REG_CKPT")
+_CLS = os.environ.get("TABLDM_V2_CLS_CKPT")
 
 
 def _need_model():
     """The model modules are bundled, so nothing to check beyond the import itself."""
-    import tabldm.v1_5._model  # noqa: F401
+    import tabldm.v2._model  # noqa: F401
 
 
-@pytest.mark.skipif(not _REG or not os.path.isfile(_REG or ""), reason="TABLDM_V15_REG_CKPT not set")
-def test_v15_regression_end_to_end():
+@pytest.mark.skipif(not _REG or not os.path.isfile(_REG or ""), reason="TABLDM_V2_REG_CKPT not set")
+def test_v2_regression_end_to_end():
     _need_model()
     rng = np.random.default_rng(7)
     X = rng.standard_normal((80, 6)).astype(np.float32)
     y = X @ rng.standard_normal(6) + 0.1 * rng.standard_normal(80)
-    reg = tabldm.TabLDMv15Regressor(model_path=_REG, n_estimators=2, device="cpu")
+    reg = tabldm.TabLDMv2Regressor(model_path=_REG, n_estimators=2, device="cpu")
     pred = reg.fit(X[:60], y[:60]).predict(X[60:])
     assert pred.shape == (20,) and np.isfinite(pred).all()
     assert np.corrcoef(pred, y[60:])[0, 1] > 0.5
     reg.clear()
 
 
-@pytest.mark.skipif(not _CLS or not os.path.isfile(_CLS or ""), reason="TABLDM_V15_CLS_CKPT not set")
-def test_v15_classification_end_to_end():
+@pytest.mark.skipif(not _CLS or not os.path.isfile(_CLS or ""), reason="TABLDM_V2_CLS_CKPT not set")
+def test_v2_classification_end_to_end():
     _need_model()
     rng = np.random.default_rng(42)
     X = rng.standard_normal((90, 6)).astype(np.float32)
     y = (X[:, 0] + 0.1 * rng.standard_normal(90) > 0).astype(int)
-    clf = tabldm.TabLDMv15Classifier(model_path=_CLS, n_estimators=2, device="cpu")
+    clf = tabldm.TabLDMv2Classifier(model_path=_CLS, n_estimators=2, device="cpu")
     proba = clf.fit(X[:70], y[:70]).predict_proba(X[70:])
     assert proba.shape == (20, 2)
     np.testing.assert_allclose(proba.sum(axis=1), 1.0, atol=1e-4)

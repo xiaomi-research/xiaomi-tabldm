@@ -99,8 +99,8 @@ def test_imports():
     expected = {
         "TabLDMClassifier",
         "TabLDMRegressor",
-        "TabLDMv15Classifier",
-        "TabLDMv15Regressor",
+        "TabLDMv2Classifier",
+        "TabLDMv2Regressor",
         "InferenceConfig",
         "get_estimator_class",
         "detect_version",

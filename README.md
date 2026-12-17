@@ -26,9 +26,9 @@
 - **[29 Sept 2026] 🚀 Updated inference code for regression.** 
   Updated the Xiaomi-TabLDM inference code for regression. For the details, see [changes0929-reg](https://github.com/xiaomi-research/xiaomi-tabldm/commit/2d9d509334c15ce5dfa58cee49d135820b1099de).
 - **[28 Sept 2026] 🚀 Updated Xiaomi-TabLDM weights.** 
-  Updated the Xiaomi-TabLDM weights for regression ([reg_default.ckpt](https://huggingface.co/occams/Xiaomi-TabLDM/blob/main/checkpoints/reg_default.ckpt)).
+  Updated the Xiaomi-TabLDM weights for regression ([v1/reg_default.ckpt](https://huggingface.co/occams/Xiaomi-TabLDM/blob/main/checkpoints/v1/reg_default.ckpt)).
 - **[5 Sept 2026] 🚀 Xiaomi-TabLDM officially released.**
-  The Xiaomi-TabLDM technical report is released on [arxiv](https://arxiv.org/abs/2609.03880). The Xiaomi-TabLDM weights ([`reg_default.ckpt` and `clf_default.ckpt`](https://huggingface.co/occams/Xiaomi-TabLDM/tree/main/checkpoints)) and inference code are released with this repository. The project is open-sourced under the [Apache License 2.0](https://github.com/xiaomi-research/xiaomi-tabldm/blob/main/LICENSE).
+  The Xiaomi-TabLDM technical report is released on [arxiv](https://arxiv.org/abs/2609.03880). The Xiaomi-TabLDM weights ([`checkpoints/v1`](https://huggingface.co/occams/Xiaomi-TabLDM/tree/main/checkpoints/v1), [`checkpoints/v2`](https://huggingface.co/occams/Xiaomi-TabLDM/tree/main/checkpoints/v2)) and inference code are released with this repository. The project is open-sourced under the [Apache License 2.0](https://github.com/xiaomi-research/xiaomi-tabldm/blob/main/LICENSE).
 
 
 ---
@@ -136,7 +136,7 @@ conda install pytorch -c pytorch
 ```python
 from tabldm import TabLDMClassifier
 
-clf = TabLDMClassifier(model_path="checkpoints/clf_default.ckpt")
+clf = TabLDMClassifier(model_path="checkpoints/v1/clf_default.ckpt")
 clf.fit(X_train, y_train)          # In-context learning: no weight updates
 pred = clf.predict(X_test)
 proba = clf.predict_proba(X_test)  # (n_test, n_classes)
@@ -147,7 +147,7 @@ proba = clf.predict_proba(X_test)  # (n_test, n_classes)
 ```python
 from tabldm import TabLDMRegressor
 
-reg = TabLDMRegressor(model_path="checkpoints/reg_default.ckpt")
+reg = TabLDMRegressor(model_path="checkpoints/v1/reg_default.ckpt")
 reg.fit(X_train, y_train)
 pred = reg.predict(X_test)
 ```
@@ -171,7 +171,7 @@ requires additional GPU/CPU memory, so choose the setting based on your use case
 
 ```python
 clf = TabLDMClassifier(
-    kv_cache=True, model_path="checkpoints/clf_default.ckpt"
+    kv_cache=True, model_path="checkpoints/v1/clf_default.ckpt"
 )
 clf.fit(X_train, y_train)          # Build the cache once
 clf.predict(X_test_batch_1)        # Reuse the cached context
@@ -216,7 +216,7 @@ clf = TabLDMClassifier(
     kv_cache=False,               # Cache training-data KV projections for repeated inference
     model_path=None,              # Checkpoint path; None downloads from Hugging Face
     allow_auto_download=True,     # Download automatically when not found locally
-    checkpoint_version="checkpoints/clf_default.ckpt",  # Pretrained checkpoint version
+    checkpoint_version="checkpoints/v1/clf_default.ckpt",  # Pretrained checkpoint version
     device=None,                  # Inference device; None selects CUDA or CPU automatically
     use_amp="auto",               # Automatic mixed precision for faster inference
     use_fa3="auto",               # Flash Attention 3 on Hopper GPUs such as H100
@@ -253,25 +253,26 @@ local filesystem path. The first lookup uses the local Hugging Face cache
 
 ## Available Models
 
-| Model          | Classifier           | Regressor           |
-| -------------- | -------------------- | ------------------- |
-| **Xiaomi-TabLDM** | [`XiaomiTabLDMClassifier`](https://huggingface.co/occams/Xiaomi-TabLDM/resolve/main/checkpoints/clf_default.ckpt) | [`XiaomiTabLDMRegressor`](https://huggingface.co/occams/Xiaomi-TabLDM/resolve/main/checkpoints/reg_default.ckpt) |
+| Model | Classifier | Regressor |
+| ----- | ---------- | --------- |
+| **Xiaomi-TabLDM v1** | [`TabLDMClassifier`](https://huggingface.co/occams/Xiaomi-TabLDM/resolve/main/checkpoints/v1/clf_default.ckpt) | [`TabLDMRegressor`](https://huggingface.co/occams/Xiaomi-TabLDM/resolve/main/checkpoints/v1/reg_default.ckpt) |
+| **Xiaomi-TabLDM v2** | [`TabLDMv2Classifier`](https://huggingface.co/occams/Xiaomi-TabLDM/resolve/main/checkpoints/v2/clf_v2.ckpt) | [`TabLDMv2Regressor`](https://huggingface.co/occams/Xiaomi-TabLDM/resolve/main/checkpoints/v2/reg_v2.ckpt) |
 
 
 ## Model Versions
 
-The package now ships two model lines:
+| Version | Estimators | Checkpoints |
+| ------- | ---------- | ----------- |
+| **v1** (default) | `TabLDMClassifier`, `TabLDMRegressor` | `checkpoints/v1/clf_default.ckpt`, `checkpoints/v1/reg_default.ckpt` |
+| **v2** | `TabLDMv2Classifier`, `TabLDMv2Regressor` | `checkpoints/v2/clf_v2.ckpt`, `checkpoints/v2/reg_v2.ckpt` |
 
-| Version | Estimators |
-| ------- | ---------- |
-| **v1** (default) | `TabLDMClassifier`, `TabLDMRegressor` |
-| **v1.5** | `TabLDMv15Classifier`, `TabLDMv15Regressor` |
+v1 keeps its previous behavior and stays the default. v2 is a newly added model line; it loads
+the pretrained weights from a local checkpoint given by `model_path`, or from the Hugging Face
+Hub when `model_path` is omitted.
 
-v1 keeps its previous behavior and stays the default. v1.5 is a newly added model line; it loads
-the pretrained weights from a local checkpoint given by `model_path`. Together with v1.5, the
-package architecture was reorganized so that each model version lives in its own subpackage under
-`tabldm/` (see [Package Layout](#package-layout)). The public API and the previous import paths are
-unchanged, so estimators saved with `save()` keep loading.
+Together with v2, the package architecture was reorganized so that each model version lives in
+its own subpackage under `tabldm/` (see [Package Layout](#package-layout)). The public API and
+the previous import paths are unchanged, so estimators saved with `save()` keep loading.
 
 ## Testing
 
@@ -350,9 +351,9 @@ tabldm/
 │   └── _sklearn/                 # scikit-learn interface
 │       ├── base.py, classifier.py, regressor.py
 │       └── preprocessing.py, sklearn_utils.py
-└── v1_5/                # Model line v1.5 (flat _model/ package)
+└── v2/                # Model line v2 (flat _model/ package)
     ├── _sklearn/                 # scikit-learn interface
-    │   ├── estimators.py             # TabLDMv15Classifier / TabLDMv15Regressor
+    │   ├── estimators.py             # TabLDMv2Classifier / TabLDMv2Regressor
     │   ├── encoding.py               # dtype inference and input encoding
     │   ├── enhance.py                # inference-time enhancement views
     │   └── memory.py                 # out-of-memory guards and planning
