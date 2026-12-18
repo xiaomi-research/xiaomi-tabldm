@@ -93,6 +93,7 @@ from dataclasses import asdict
 from typing import Optional
 
 import numpy as np
+import pandas as pd
 from sklearn.base import BaseEstimator, ClassifierMixin, RegressorMixin
 
 from tabldm.v2._sklearn import memory as mem
@@ -107,6 +108,13 @@ from tabldm.v2._sklearn.enhance import (
     softmax_logits,
 )
 from tabldm.v2._model.config import RECIPES
+from tabldm.v2._sklearn.calibration import (
+    calibrate_predictions,
+    previous_year_reference,
+    target_stats,
+    to_calendar_day,
+    validate_calibrate_mode,
+)
 from tabldm.v2._sklearn.encoding import (
     TabularPreprocessor,
     _to_frame,
@@ -160,6 +168,11 @@ class _TabLDMv2Base(BaseEstimator):
         cat_random_by_idx: bool = False,
         random_state: int = 42,
         verbose: bool = False,
+        calibrate: str = "season_align_gated",
+        calibrate_min_skew: float = 1.0,
+        calibrate_min_train: int = 100_000,
+        calibrate_min_signed_bias_std: float = 0.5,
+        calibrate_min_predict_rows: int = 1_000,
     ):
         self.model_path = model_path
         self.recipe_mode = recipe_mode
@@ -189,6 +202,12 @@ class _TabLDMv2Base(BaseEstimator):
         self.cat_random_by_idx = cat_random_by_idx
         self.random_state = random_state
         self.verbose = verbose
+        self.calibrate = calibrate
+        self.calibrate_min_skew = calibrate_min_skew
+        self.calibrate_min_train = calibrate_min_train
+        self.calibrate_min_signed_bias_std = calibrate_min_signed_bias_std
+        self.calibrate_min_predict_rows = calibrate_min_predict_rows
+        validate_calibrate_mode(calibrate)
 
     # ---- resolution of the recipe and the device ----
     def _resolved(self) -> dict:
@@ -533,13 +552,18 @@ class _TabLDMv2Base(BaseEstimator):
         if self._task == "classification" and self.label_classes_ is not None:
             self.classes_ = self.label_classes_[np.asarray(self._model_classes_, dtype=np.int64)]
 
-    def fit(self, X, y):
+    def fit(self, X, y, dates=None):
         X, y = self._prepare(X, y)
         self.enhance_config_ = self._enhance_config()
         self._enhance_ = self._select_enhancement(self.enhance_config_)
         self._fit_core(X, y)
+        self._record_calibration_state(X, y, dates=dates)
         self._finalize()
         return self
+
+    def _record_calibration_state(self, X, y, dates=None) -> None:
+        """Hook for regression calibration state; the classifier needs none."""
+        return None
 
     def _fit_core(self, X, y):
         import torch
@@ -1111,11 +1135,81 @@ class TabLDMv2Regressor(RegressorMixin, _TabLDMv2Base):
     def _select_enhancement(self, config: EnhanceConfig):
         return config.for_regression()
 
-    def predict(self, X, output_type: str = "mean"):
-        """``"mean"`` or ``"median"`` over the predicted quantiles, in the target's own scale."""
-        quantiles = self._predict_table(X)  # [N, Q]
+    def _record_calibration_state(self, X, y, dates=None) -> None:
+        """Store the training target statistics and calendar dates used by the calibration."""
+        validate_calibrate_mode(self.calibrate)
+        y_arr = np.asarray(y, dtype=np.float64)
+        y_arr = y_arr[np.isfinite(y_arr)]
+        self._calib_y_train_ = y_arr
+        self._calib_stats_ = target_stats(y_arr)
+        self._calib_train_dates_ = None
+        self._calib_time_pos_ = []
+        if self.calibrate == "off":
+            return
+        if dates is not None:
+            d = pd.Series(dates).reset_index(drop=True)
+            if len(d) == len(y):
+                self._calib_train_dates_ = to_calendar_day(d)
+        elif getattr(self, "prep_", None) is not None and getattr(self.prep_, "time_out_", None):
+            time_pos = list(self.prep_.time_out_)
+            self._calib_train_dates_ = to_calendar_day(np.asarray(X, dtype=np.float64)[:, time_pos[0]])
+            col_index = getattr(self, "col_index_", None)
+            if col_index is None:
+                self._calib_time_pos_ = time_pos
+            else:
+                col_index = np.asarray(col_index, dtype=np.int64)
+                self._calib_time_pos_ = [
+                    int(np.flatnonzero(col_index == t)[0]) for t in time_pos if t in col_index
+                ]
+
+    def predict(self, X, output_type: str = "mean", dates=None):
+        """``"mean"`` or ``"median"`` over the predicted quantiles, in the target's own scale.
+
+        With ``calibrate`` other than ``"off"`` the mean prediction on the whole passed table is
+        shifted to the training target mean (or the previous-year calendar-window mean for the
+        ``season_align`` modes) when the gated bias check passes; see
+        :mod:`tabldm.v2._sklearn.calibration`.
+        """
+        Xp = self._prepared(X)
+        quantiles = self._predict_ready(Xp)  # [N, Q]
         if output_type == "mean":
-            return quantiles.mean(axis=1).astype(np.float32)
-        if output_type == "median":
-            return np.median(quantiles, axis=1).astype(np.float32)
-        raise ValueError(f"Unknown output_type: {output_type!r}")
+            pred = quantiles.mean(axis=1)
+        elif output_type == "median":
+            pred = np.median(quantiles, axis=1)
+        else:
+            raise ValueError(f"Unknown output_type: {output_type!r}")
+        if self.calibrate != "off" and output_type == "mean" and hasattr(self, "_calib_stats_"):
+            pred, info = self._calibrate_predictions(pred, Xp, dates=dates)
+            if info.get("applied") and self.verbose:
+                print(
+                    f"[tabldm-calib] n_train={info['n_train']} skew={info['y_train_skew']:.3f} "
+                    f"signed_bias_std={info['signed_bias_std']:.3f} shift={info['shift']:.3f} "
+                    f"ref={info['reference_kind']}",
+                    flush=True,
+                )
+        return pred.astype(np.float32)
+
+    def _calibrate_predictions(self, pred, Xp, *, dates=None):
+        reference_mean = None
+        reference_kind = "train_mean"
+        if self.calibrate.startswith("season_align") and self._calib_train_dates_ is not None:
+            test_dates = None
+            if dates is not None:
+                test_dates = to_calendar_day(pd.Series(dates).reset_index(drop=True))
+            elif self._calib_time_pos_:
+                test_dates = to_calendar_day(np.asarray(Xp, dtype=np.float64)[:, self._calib_time_pos_[0]])
+            if test_dates is not None and len(test_dates) == len(pred):
+                ref = previous_year_reference(self._calib_y_train_, self._calib_train_dates_, test_dates)
+                reference_mean = float(ref["mean"])
+                reference_kind = str(ref["kind"])
+        return calibrate_predictions(
+            pred,
+            self._calib_stats_,
+            mode=self.calibrate,
+            reference_mean=reference_mean,
+            reference_kind=reference_kind,
+            min_skew=self.calibrate_min_skew,
+            min_train=self.calibrate_min_train,
+            min_signed_bias_std=self.calibrate_min_signed_bias_std,
+            min_predict_rows=self.calibrate_min_predict_rows,
+        )
