@@ -93,7 +93,7 @@ class RandomCategoryCodes(EnsembleProcessor):
         selected=None,
         *,
         mode: str = "auto",
-        min_levels: int = 2,
+        min_levels: int = 1,
         max_levels: int = 10,
         random_state: int = 0,
     ) -> None:

@@ -73,7 +73,7 @@ Differences from the v1 estimators, all forced by the model line:
 * ``cat_random`` gives every ensemble member its own random permutation of the categorical codes
   (see :mod:`tabldm.v2._sklearn.cat_random`), and switches the target shuffle to
   ``ShuffleCategories(method="random")``. Columns are the explicit ``cat_indices``, or, without
-  them, every column with 3 to 9 observed values. ``cat_random_all_categorical`` takes every
+  them, every column with 2 to 9 observed values. ``cat_random_all_categorical`` takes every
   categorical-stype column instead; ``cat_random_by_idx`` takes only ``cat_indices``. Setting
   either mode flag on its own also enables ``cat_random``. The three flags are explicit overrides
   that apply to every task; without them the resolved enhancement arm decides, and the binary arm
