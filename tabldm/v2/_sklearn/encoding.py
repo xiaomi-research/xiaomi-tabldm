@@ -248,6 +248,8 @@ class TabularPreprocessor:
         #: output positions of categorical columns (whatever the stype), and those typed categorical
         self.categorical_out_ = [i for i, p in enumerate(keep) if self.kinds_[p] == _KIND_CAT]
         self.cat_out_ = list(self.categorical_out_) if self.categorical_as == "stype" else []
+        #: output positions of datetime columns, carried as epoch seconds
+        self.time_out_ = [i for i, p in enumerate(keep) if self.kinds_[p] == _KIND_TIME]
         self.feature_names_out_ = [str(self.columns_in_[p]) for p in keep]
         return self
 
