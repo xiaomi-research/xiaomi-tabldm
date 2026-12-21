@@ -64,7 +64,8 @@ Differences from the v1 estimators, all forced by the model line:
   classifier picks its method by the number of classes: ``multiclass`` for three or more (three
   views merged by a geometric mean, then dead-zone prior matching) and ``binary`` for two
   (``conf_reuse``: two rounds with the confident query rows injected as pseudo-labelled context,
-  then a logit blend). Both cost extra ``fit`` + ``predict`` calls; ``fit`` only stores the context.
+  then a logit blend). Multiclass views are fitted inside ``fit`` (one model per view);
+  ``predict_proba`` only reuses the fitted view models and applies the transductive matching.
   The regressor uses ``regression`` instead: a target-side identity/power round robin, plus the
   optional tail clip of the power members' quantile grids. ``enhance_options`` overrides the
   methods and their knobs. The defaults live in
@@ -888,7 +889,19 @@ class TabLDMv2Classifier(ClassifierMixin, _TabLDMv2Base):
 
     _task = "classification"
 
+    def _clear_view_estimators(self) -> None:
+        """Clear and forget the fitted multiclass view estimators (best effort)."""
+        estimators = getattr(self, "_view_estimators_", None)
+        if estimators:
+            for estimator in estimators.values():
+                try:
+                    estimator.clear()
+                except Exception:
+                    pass
+        self._view_estimators_ = {}
+
     def fit(self, X, y):
+        self._clear_view_estimators()
         self._views_ = None
         self._context_used_ = None
         X, y = self._prepare(X, y)
@@ -928,8 +941,41 @@ class TabLDMv2Classifier(ClassifierMixin, _TabLDMv2Base):
         self._views_ = ViewBuilder(
             enhancement.views, self.cat_indices_, merged_cat, self.random_state, onehot_columns=self.onehot_indices_
         ).fit(X)
-        self._X_context_, self._y_context_ = X, y
         self.view_memory_reports_ = {}
+        estimators = {}
+        try:
+            # Fit one estimator per view here, in ``fit``: ``predict_proba`` must only reuse the
+            # fitted models (and never refit them per call).
+            for view in self._views_.views:
+                x_train, cat = self._views_.transform(view, X)
+                estimator = self._view_estimator(cat)
+                try:
+                    estimator.fit(x_train, y)
+                    if not np.array_equal(estimator.classes_, self._model_classes_):
+                        raise RuntimeError(
+                            f"View {view!r} saw classes {estimator.classes_.tolist()}, expected "
+                            f"{self._model_classes_.tolist()}; a memory-mode context reduction dropped a class."
+                        )
+                except BaseException:
+                    estimator.clear()
+                    raise
+                estimators[view] = estimator
+                self.view_memory_reports_[view] = estimator.memory_report_
+                # v2's ``model_path`` is optional: remember the resolved checkpoint so the other
+                # views load the same local copy instead of resolving it again.
+                if self.model_path is None and estimator.model_path is not None:
+                    self.model_path = estimator.model_path
+                del x_train
+        except BaseException:
+            for estimator in estimators.values():
+                try:
+                    estimator.clear()
+                except Exception:
+                    pass
+            self._view_estimators_ = {}
+            self._views_ = None
+            raise
+        self._view_estimators_ = estimators
         self._finalize()
         return self
 
@@ -947,27 +993,23 @@ class TabLDMv2Classifier(ClassifierMixin, _TabLDMv2Base):
         X = np.asarray(self._transform_X(X), dtype=np.float64)
         if len(X) == 0:  # nothing to predict (and prior matching needs n_test > 0)
             return np.empty((0, len(self.classes_)), dtype=np.float32)
+        estimators = getattr(self, "_view_estimators_", None)
+        if self._views_ is None or not estimators:
+            raise RuntimeError("This estimator has no fitted view models; call fit first.")
         probas = []
         for view in self._views_.views:
-            x_train, cat = self._views_.transform(view, self._X_context_)
+            estimator = estimators.get(view)
+            if estimator is None or not hasattr(estimator, "model_"):
+                raise RuntimeError(f"View {view!r} was not fitted; call fit first.")
             x_test, _ = self._views_.transform(view, X)
-            estimator = self._view_estimator(cat)
-            try:
-                estimator.fit(x_train, self._y_context_)
-                if self.model_path is None:
-                    self.model_path = estimator.model_path
-                p = estimator.predict_proba(x_test)
-                if p.shape[1] != len(self.classes_) or not np.array_equal(estimator.classes_, self._model_classes_):
-                    raise RuntimeError(
-                        f"View {view!r} saw classes {estimator.classes_.tolist()}, expected {self._model_classes_.tolist()}; "
-                        "a memory-mode context reduction dropped a class."
-                    )
-                self.view_memory_reports_[view] = estimator.memory_report_
-            finally:
-                estimator.clear()
-                mem.release_memory()
+            p = estimator.predict_proba(x_test)
+            if p.shape[1] != len(self.classes_) or not np.array_equal(estimator.classes_, self._model_classes_):
+                raise RuntimeError(
+                    f"View {view!r} saw classes {estimator.classes_.tolist()}, expected {self._model_classes_.tolist()}; "
+                    "a memory-mode context reduction dropped a class."
+                )
             probas.append(np.asarray(p, dtype=np.float64))
-            del x_train, x_test
+            del x_test
         merged = probas[0] if len(probas) == 1 else geometric_mean(probas)
         self.deploy_agg_ = merged  # the merged probabilities before prior matching
         method = self._enhance_.method
@@ -1108,7 +1150,8 @@ class TabLDMv2Classifier(ClassifierMixin, _TabLDMv2Base):
         return self.classes_[self.predict_proba(X).argmax(axis=1)]
 
     def clear(self) -> None:
-        """Drop the model and, with enhancement, the stored context."""
+        """Drop the model and, with enhancement, the fitted view models and stored context."""
+        self._clear_view_estimators()
         super().clear()
         for name in ("_X_context_", "_y_context_", "_context_used_"):
             if hasattr(self, name):
